@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -324,18 +325,50 @@ var providerRules = []ProviderRule{
 // stamps Provider/ProviderRule/ProviderSignal onto it. Unmatched
 // mail stays "unknown" with empty rule/signal.
 func Classify(msg *ParsedMessage) {
+	// DKIM only counts once cryptographically verified (auth.go) — an
+	// unverified d= header is sender-controlled decoration anyone can
+	// forge. Return-Path falls back to the envelope sender (MAIL FROM)
+	// when the header is absent.
+	returnPathCandidates := nonEmpty(msg.returnPathDomain())
+	if envDomain := domainOfAddress(msg.MailFrom); envDomain != "" && !slices.Contains(returnPathCandidates, envDomain) {
+		returnPathCandidates = append(returnPathCandidates, envDomain)
+	}
 	candidates := map[string][]string{
-		"dkim":        msg.dkimDomains(),
-		"return_path": nonEmpty(msg.returnPathDomain()),
+		"dkim":        msg.DKIMVerifiedDomains,
+		"return_path": returnPathCandidates,
 		"received":    msg.receivedHosts(),
 		"message_id":  nonEmpty(msg.messageIDDomain()),
 		"x_mailer":    mailerValues(msg),
 		"ptr":         nonEmpty(msg.SenderIPPtr),
 	}
 
+	applyRule := func(rule ProviderRule, signal string) {
+		msg.Provider = rule.Provider
+		msg.ProviderRule = fmt.Sprintf("%s:%s", signal, rule.Pattern)
+		msg.ProviderSignal = signal
+	}
+
 	for _, signal := range signalPriority {
 		values := candidates[signal]
 		if len(values) == 0 {
+			continue
+		}
+		if signal == "received" {
+			// Hop order beats rule-table order: the newest hop is
+			// first in the Received list, and an older (possibly
+			// forged) hop must not outrank it. Rules only break
+			// ties within the same hop.
+			for _, host := range values {
+				for _, rule := range providerRules {
+					if rule.Signal != signal {
+						continue
+					}
+					if ruleMatches(signal, host, rule.Pattern) {
+						applyRule(rule, signal)
+						return
+					}
+				}
+			}
 			continue
 		}
 		for _, rule := range providerRules {
@@ -344,9 +377,7 @@ func Classify(msg *ParsedMessage) {
 			}
 			for _, value := range values {
 				if ruleMatches(signal, value, rule.Pattern) {
-					msg.Provider = rule.Provider
-					msg.ProviderRule = fmt.Sprintf("%s:%s", signal, rule.Pattern)
-					msg.ProviderSignal = signal
+					applyRule(rule, signal)
 					return
 				}
 			}

@@ -3,7 +3,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -38,17 +45,34 @@ func TestClassifySignals(t *testing.T) {
 		signal   string
 	}{
 		{
-			name: "dkim ses",
-			msg: &ParsedMessage{Headers: map[string][]string{
-				"DKIM-Signature": {"v=1; a=rsa-sha256; d=amazonses.com; s=6"},
-			}},
+			name: "verified dkim ses",
+			msg: &ParsedMessage{
+				Headers:             map[string][]string{"DKIM-Signature": {"v=1; a=rsa-sha256; d=amazonses.com; s=6"}},
+				DKIMVerifiedDomains: []string{"amazonses.com"},
+			},
 			provider: "Amazon SES (AWS)", signal: "dkim",
+		},
+		{
+			name: "unverified dkim header ignored",
+			msg: &ParsedMessage{
+				Headers:  map[string][]string{"DKIM-Signature": {"v=1; a=rsa-sha256; d=amazonses.com; s=6"}},
+				Received: []string{"from mail-oo1-f20.google.com by mx.reru.sh"},
+			},
+			provider: "Google Workspace", signal: "received",
 		},
 		{
 			name: "return-path resend",
 			msg: &ParsedMessage{Headers: map[string][]string{
 				"Return-Path": {"<bounce@bounces.resend.com>"},
 			}},
+			provider: "Resend", signal: "return_path",
+		},
+		{
+			name: "envelope sender fallback",
+			msg: &ParsedMessage{
+				MailFrom: "bounce@bounces.resend.com",
+				Headers:  map[string][]string{},
+			},
 			provider: "Resend", signal: "return_path",
 		},
 		{
@@ -59,9 +83,10 @@ func TestClassifySignals(t *testing.T) {
 			provider: "SendGrid", signal: "received",
 		},
 		{
-			name: "received google",
+			name: "received hop order: newest hop wins",
 			msg: &ParsedMessage{Received: []string{
 				"from mail-oo1-f20.google.com by mx.reru.sh",
+				"from o3.sendgrid.net by mail-oo1-f20.google.com",
 			}},
 			provider: "Google Workspace", signal: "received",
 		},
@@ -83,10 +108,10 @@ func TestClassifySignals(t *testing.T) {
 			provider: "Scaleway", signal: "ptr",
 		},
 		{
-			name: "dkim beats received",
+			name: "verified dkim beats received",
 			msg: &ParsedMessage{
-				Headers:  map[string][]string{"DKIM-Signature": {"v=1; d=sendgrid.net; s=k"}},
-				Received: []string{"from mail-oo1-f20.google.com by mx.reru.sh"},
+				DKIMVerifiedDomains: []string{"sendgrid.net"},
+				Received:            []string{"from mail-oo1-f20.google.com by mx.reru.sh"},
 			},
 			provider: "SendGrid", signal: "dkim",
 		},
@@ -157,6 +182,136 @@ func TestParseMessageFixture(t *testing.T) {
 	}
 }
 
+func TestParseCharsetISO8859AndSanitize(t *testing.T) {
+	// café encoded as latin1 byte 0xE9, plus hostile HTML.
+	raw := "From: Bob <bob@example.com>\r\n" +
+		"To: x@reru.sh\r\n" +
+		"Subject: test\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/alternative; boundary=\"B\"\r\n\r\n" +
+		"--B\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n" +
+		"caf\xe9 au lait\r\n" +
+		"--B\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n" +
+		"<script>alert(1)</script><p onclick=\"evil()\">caf\xe9</p><a href=\"javascript:alert(1)\">x</a>\r\n" +
+		"--B--\r\n"
+	msg := ParseMessage([]byte(raw), "127.0.0.1", "mx.example", "bob@example.com", []string{"x@reru.sh"}, time.Now().UTC())
+	if !strings.Contains(msg.BodyText, "café au lait") {
+		t.Errorf("charset decode failed, body_text=%q", msg.BodyText)
+	}
+	if strings.Contains(msg.BodyHTML, "<script") || strings.Contains(msg.BodyHTML, "onclick") || strings.Contains(msg.BodyHTML, "javascript:") {
+		t.Errorf("html not sanitized: %q", msg.BodyHTML)
+	}
+	if !strings.Contains(msg.BodyHTML, "café") {
+		t.Errorf("html body missing café: %q", msg.BodyHTML)
+	}
+}
+
+func TestMIMEDepthLimit(t *testing.T) {
+	// 30 nested multiparts around a text leaf: walk must stop at the
+	// depth budget instead of recursing (and blowing up) unboundedly.
+	inner := "Content-Type: text/plain\r\n\r\ndeep body"
+	for i := 0; i < 30; i++ {
+		inner = "Content-Type: multipart/mixed; boundary=\"N" + fmt.Sprint(i) + "\"\r\n\r\n" +
+			"--N" + fmt.Sprint(i) + "\r\n" + inner + "\r\n--N" + fmt.Sprint(i) + "--"
+	}
+	raw := "From: a@b.example\r\nTo: x@reru.sh\r\nSubject: deep\r\nMIME-Version: 1.0\r\n" + inner + "\r\n"
+	msg := ParseMessage([]byte(raw), "127.0.0.1", "mx.example", "a@b.example", []string{"x@reru.sh"}, time.Now().UTC())
+	if msg.BodyText == "deep body" {
+		t.Errorf("depth limit not enforced (leaf at depth 30 was reached)")
+	}
+	if len(msg.Attachments) > maxMIMEParts {
+		t.Errorf("attachments unbounded: %d", len(msg.Attachments))
+	}
+}
+
+func TestDKIMVerificationRoundTrip(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := "hello dkim\r\n"
+	bh := sha256.Sum256(canonicalizeBody([]byte(body), true))
+
+	headers := []string{
+		"From: Alice <alice@shop.example>",
+		"To: Bob <bob@reru.sh>",
+		"Subject: signed",
+		"Date: Fri, 27 Dec 2026 01:00:00 +0000",
+	}
+	sigTemplate := "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=test; " +
+		"h=from:to:subject:date; bh=" + base64.StdEncoding.EncodeToString(bh[:]) + "; b="
+
+	// Signing input: canonicalized signed headers + sig field with
+	// empty b= (same construction the verifier uses).
+	fields, _ := splitRawMessage([]byte(strings.Join(headers, "\r\n") + "\r\n" + sigTemplate + "\r\n\r\n" + body))
+	var canon strings.Builder
+	for _, name := range []string{"from", "to", "subject", "date"} {
+		for _, f := range fields {
+			if strings.EqualFold(f.Name, name) {
+				canon.WriteString(canonicalizeHeader(f, true) + "\r\n")
+				break
+			}
+		}
+	}
+	for _, f := range fields {
+		if strings.EqualFold(f.Name, "DKIM-Signature") {
+			canon.WriteString(canonicalizeHeader(f, true))
+		}
+	}
+	digest := sha256.Sum256([]byte(canon.String()))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawGood := strings.Join(headers, "\r\n") + "\r\n" +
+		strings.Replace(sigTemplate, "b=", "b="+base64.StdEncoding.EncodeToString(sig), 1) +
+		"\r\n\r\n" + body
+
+	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevTXT := dnsLookupTXT
+	dnsLookupTXT = func(_ context.Context, name string) ([]string, error) {
+		if name == "test._domainkey.example.com" {
+			return []string{"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(pubDER)}, nil
+		}
+		return nil, fmt.Errorf("nxdomain")
+	}
+	t.Cleanup(func() { dnsLookupTXT = prevTXT })
+
+	ctx := context.Background()
+	got := verifyDKIMDomains(ctx, []byte(rawGood))
+	if len(got) != 1 || got[0] != "example.com" {
+		t.Fatalf("verified = %v, want [example.com]", got)
+	}
+	tampered := strings.Replace(rawGood, "hello dkim", "HELLO DKIM", 1)
+	if got := verifyDKIMDomains(ctx, []byte(tampered)); len(got) != 0 {
+		t.Fatalf("tampered body verified: %v", got)
+	}
+}
+
+func TestSPFBasicPolicies(t *testing.T) {
+	prevTXT := dnsLookupTXT
+	dnsLookupTXT = func(_ context.Context, name string) ([]string, error) {
+		if name == "example.com" {
+			return []string{"v=spf1 ip4:203.0.113.7 -all"}, nil
+		}
+		return nil, fmt.Errorf("nxdomain")
+	}
+	t.Cleanup(func() { dnsLookupTXT = prevTXT })
+
+	if got := evaluateSPF(context.Background(), "203.0.113.7", "example.com"); got != "pass" {
+		t.Errorf("matching ip4: got %q want pass", got)
+	}
+	if got := evaluateSPF(context.Background(), "198.51.100.9", "example.com"); got != "fail" {
+		t.Errorf("non-matching ip4 with -all: got %q want fail", got)
+	}
+	if got := parseDMARCPolicy("v=DMARC1; p=reject; rua=mailto:x@y.example"); got != "reject" {
+		t.Errorf("dmarc policy = %q", got)
+	}
+}
+
 type fakeSaver struct {
 	msgs []*ParsedMessage
 }
@@ -166,13 +321,13 @@ func (f *fakeSaver) SaveMessage(_ context.Context, msg *ParsedMessage) error {
 	return nil
 }
 
-func TestSMTPServerEndToEnd(t *testing.T) {
-	// Pick a free port, then hand it to the server.
+func startTestServer(t *testing.T, saver messageSaver) (addr string, closeFn func()) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
+	addr = ln.Addr().String()
 	_ = ln.Close()
 
 	cfg := &Config{
@@ -180,17 +335,30 @@ func TestSMTPServerEndToEnd(t *testing.T) {
 		MailHostname:    "mx.reru.sh",
 		SMTPAddr:        addr,
 		SMTPTimeout:     10 * time.Second,
+		MaxSession:      time.Minute,
 		MaxMessageBytes: 1 << 20,
 		MaxRecipients:   20,
 		MaxConcurrent:   5,
+		MaxPerIP:        5,
 	}
-	saver := &fakeSaver{}
-	srv := NewSMTPServer(cfg, saver)
+	srv, err := NewSMTPServer(cfg, saver)
+	if err != nil {
+		t.Fatal(err)
+	}
 	go func() { _ = srv.ListenAndServe() }()
-	defer srv.Close()
+	return addr, func() { _ = srv.Close() }
+}
 
-	// Wait for listen.
+type smtpTestClient struct {
+	t    *testing.T
+	conn net.Conn
+	r    *bufio.Reader
+}
+
+func dialTestClient(t *testing.T, addr string) *smtpTestClient {
+	t.Helper()
 	var conn net.Conn
+	var err error
 	for i := 0; i < 50; i++ {
 		conn, err = net.DialTimeout("tcp", addr, 200*time.Millisecond)
 		if err == nil {
@@ -201,65 +369,165 @@ func TestSMTPServerEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial server: %v", err)
 	}
-	defer conn.Close()
-	r := bufio.NewReader(conn)
-	readLine := func() string {
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		line, err := r.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read: %v (line %q)", err, line)
-		}
-		return strings.TrimRight(line, "\r\n")
-	}
-	expectPrefix := func(prefix string) string {
-		line := readLine()
-		// Multiline replies: consume until "250 " final line.
-		for len(line) >= 4 && line[3] == '-' {
-			line = readLine()
-		}
-		if !strings.HasPrefix(line, prefix) {
-			t.Fatalf("got %q, want prefix %q", line, prefix)
-		}
-		return line
-	}
-	send := func(s string) {
-		if _, err := fmt.Fprintf(conn, "%s\r\n", s); err != nil {
-			t.Fatal(err)
-		}
-	}
+	c := &smtpTestClient{t: t, conn: conn, r: bufio.NewReader(conn)}
+	c.expectPrefix("220")
+	return c
+}
 
-	expectPrefix("220")
-	send("EHLO tester.example")
-	expectPrefix("250")
-	send("MAIL FROM:<alice@shop.example>")
-	expectPrefix("250")
-	// Off-domain recipient must be rejected (not an open relay).
-	send("RCPT TO:<someone@elsewhere.example>")
-	expectPrefix("554")
-	send("RCPT TO:<spam-test123@reru.sh>")
-	expectPrefix("250")
-	send("DATA")
-	expectPrefix("354")
-	for _, l := range strings.Split(strings.ReplaceAll(fixtureMail, "\r\n", "\n"), "\n") {
-		send(l)
+func (c *smtpTestClient) readLine() string {
+	c.t.Helper()
+	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := c.r.ReadString('\n')
+	if err != nil {
+		c.t.Fatalf("read: %v (line %q)", err, line)
 	}
-	send(".")
-	expectPrefix("250")
-	send("QUIT")
-	expectPrefix("221")
+	return strings.TrimRight(line, "\r\n")
+}
+
+func (c *smtpTestClient) expectPrefix(prefix string) string {
+	c.t.Helper()
+	line := c.readLine()
+	for len(line) >= 4 && line[3] == '-' {
+		line = c.readLine()
+	}
+	if !strings.HasPrefix(line, prefix) {
+		c.t.Fatalf("got %q, want prefix %q", line, prefix)
+	}
+	return line
+}
+
+func (c *smtpTestClient) send(s string) {
+	c.t.Helper()
+	if _, err := fmt.Fprintf(c.conn, "%s\r\n", s); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func (c *smtpTestClient) sendRaw(s string) {
+	c.t.Helper()
+	if _, err := io.WriteString(c.conn, s); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func TestSMTPServerEndToEnd(t *testing.T) {
+	saver := &fakeSaver{}
+	addr, closeFn := startTestServer(t, saver)
+	defer closeFn()
+
+	c := dialTestClient(t, addr)
+	defer c.conn.Close()
+
+	c.send("EHLO tester.example")
+	c.expectPrefix("250")
+	c.send("MAIL FROM:<alice@shop.example>")
+	c.expectPrefix("250")
+	// Off-domain recipient must be rejected (not an open relay).
+	c.send("RCPT TO:<someone@elsewhere.example>")
+	c.expectPrefix("554")
+	c.send("RCPT TO:<spam-test123@reru.sh>")
+	c.expectPrefix("250")
+	c.send("DATA")
+	c.expectPrefix("354")
+	for _, l := range strings.Split(strings.ReplaceAll(fixtureMail, "\r\n", "\n"), "\n") {
+		c.send(l)
+	}
+	c.send(".")
+	c.expectPrefix("250")
+	c.send("QUIT")
+	c.expectPrefix("221")
 
 	if len(saver.msgs) != 1 {
 		t.Fatalf("saved messages = %d, want 1", len(saver.msgs))
 	}
 	msg := saver.msgs[0]
-	if msg.Provider != "SendGrid (AWS)" && msg.Provider != "SendGrid" {
-		// Message-ID fixture domain o3.sendgrid.net classifies as SendGrid.
-		t.Errorf("provider = %q, want SendGrid", msg.Provider)
+	if msg.Provider != "SendGrid" {
+		t.Errorf("provider = %q, want SendGrid (message-id signal)", msg.Provider)
 	}
 	if msg.SenderIP != "127.0.0.1" {
 		t.Errorf("sender_ip = %q, want 127.0.0.1", msg.SenderIP)
 	}
 	if len(msg.Attachments) != 1 {
 		t.Errorf("attachments = %d, want 1", len(msg.Attachments))
+	}
+}
+
+func TestSMTPAddressingRules(t *testing.T) {
+	saver := &fakeSaver{}
+	addr, closeFn := startTestServer(t, saver)
+	defer closeFn()
+
+	c := dialTestClient(t, addr)
+	defer c.conn.Close()
+
+	c.send("EHLO tester.example")
+	c.expectPrefix("250")
+	// MAIL without FROM: is junk syntax, not a sender.
+	c.send("MAIL junk")
+	c.expectPrefix("501")
+	// Null reverse-path (bounce) is valid.
+	c.send("MAIL FROM:<>")
+	c.expectPrefix("250")
+	// Bare localpart postmaster expands to our domain.
+	c.send("RCPT TO:<postmaster>")
+	c.expectPrefix("250")
+	// Duplicate recipient acknowledged but stored once.
+	c.send("RCPT TO:<postmaster@reru.sh>")
+	c.expectPrefix("250")
+	// Empty localpart is invalid.
+	c.send("RCPT TO:<@reru.sh>")
+	c.expectPrefix("553")
+	c.send("DATA")
+	c.expectPrefix("354")
+	c.send("Subject: bounce test")
+	c.send("")
+	c.send("body")
+	c.send(".")
+	c.expectPrefix("250")
+	c.send("QUIT")
+	c.expectPrefix("221")
+
+	if len(saver.msgs) != 1 {
+		t.Fatalf("saved = %d, want 1", len(saver.msgs))
+	}
+	msg := saver.msgs[0]
+	if msg.MailFrom != "" {
+		t.Errorf("mail_from = %q, want empty (bounce)", msg.MailFrom)
+	}
+	if len(msg.Recipients) != 1 || msg.Recipients[0] != "postmaster@reru.sh" {
+		t.Errorf("recipients = %v, want [postmaster@reru.sh]", msg.Recipients)
+	}
+}
+
+func TestBareLFDotDoesNotTerminateData(t *testing.T) {
+	saver := &fakeSaver{}
+	addr, closeFn := startTestServer(t, saver)
+	defer closeFn()
+
+	c := dialTestClient(t, addr)
+	defer c.conn.Close()
+
+	c.send("EHLO tester.example")
+	c.expectPrefix("250")
+	c.send("MAIL FROM:<alice@shop.example>")
+	c.expectPrefix("250")
+	c.send("RCPT TO:<spam-x@reru.sh>")
+	c.expectPrefix("250")
+	c.send("DATA")
+	c.expectPrefix("354")
+	c.sendRaw("Subject: smuggle test\r\n\r\nline1\r\n")
+	c.sendRaw(".\n") // bare LF dot: content, NOT a terminator
+	c.sendRaw("line2\r\n")
+	c.sendRaw(".\r\n") // real terminator
+	c.expectPrefix("250")
+	c.send("QUIT")
+	c.expectPrefix("221")
+
+	if len(saver.msgs) != 1 {
+		t.Fatalf("saved = %d, want exactly 1 (no smuggled split)", len(saver.msgs))
+	}
+	body := saver.msgs[0].BodyText
+	if !strings.Contains(body, "line1") || !strings.Contains(body, "line2") {
+		t.Errorf("body missing lines around bare-LF dot: %q", body)
 	}
 }

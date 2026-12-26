@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -55,7 +56,7 @@ func openStore(cfg *Config) (*Store, error) {
 			return nil, fmt.Errorf("init oci: %w", err)
 		}
 		store.oci = client
-	} else if err := os.MkdirAll(cfg.SpoolDir, 0o755); err != nil {
+	} else if err := os.MkdirAll(cfg.SpoolDir, 0o700); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("create spool dir: %w", err)
 	}
@@ -97,8 +98,16 @@ CREATE TABLE IF NOT EXISTS inbound_message (
   raw_storage text NOT NULL DEFAULT 'oci',
   raw_size_bytes bigint NOT NULL DEFAULT 0,
   attachment_count int NOT NULL DEFAULT 0,
+  spf_result text NOT NULL DEFAULT '',
+  dmarc_result text NOT NULL DEFAULT '',
+  dkim_verified_domains jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ptr_forward_confirmed boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE inbound_message ADD COLUMN IF NOT EXISTS spf_result text NOT NULL DEFAULT '';
+ALTER TABLE inbound_message ADD COLUMN IF NOT EXISTS dmarc_result text NOT NULL DEFAULT '';
+ALTER TABLE inbound_message ADD COLUMN IF NOT EXISTS dkim_verified_domains jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE inbound_message ADD COLUMN IF NOT EXISTS ptr_forward_confirmed boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS inbound_message_recipient_idx ON inbound_message (recipient);
 CREATE INDEX IF NOT EXISTS inbound_message_message_id_idx ON inbound_message (message_id);
 CREATE INDEX IF NOT EXISTS inbound_message_received_at_idx ON inbound_message (received_at DESC);
@@ -122,7 +131,7 @@ CREATE INDEX IF NOT EXISTS inbound_attachment_message_idx ON inbound_attachment 
 // every recipient row), then attachment objects, then one DB row per
 // recipient in a single transaction. Any failure aborts the whole
 // save so the SMTP layer can answer 451 and the sender retries.
-func (s *Store) SaveMessage(ctx context.Context, msg *ParsedMessage) error {
+func (s *Store) SaveMessage(ctx context.Context, msg *ParsedMessage) (err error) {
 	now := msg.ReceivedAt
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -130,7 +139,21 @@ func (s *Store) SaveMessage(ctx context.Context, msg *ParsedMessage) error {
 	datePrefix := fmt.Sprintf("inbound/%04d/%02d/%02d", now.Year(), int(now.Month()), now.Day())
 	rawKey := fmt.Sprintf("%s/%s.eml", datePrefix, newUUID())
 
+	// Orphan cleanup: objects uploaded before a later failure (DB
+	// insert, a subsequent attachment PUT, ...) are removed again so
+	// failed saves never leak storage.
+	var uploaded []string
 	rawStorage := "oci"
+	defer func() {
+		if err != nil {
+			for _, key := range uploaded {
+				if derr := s.deleteObject(ctx, key, rawStorage); derr != nil {
+					log.Printf("[mailserver] orphan cleanup failed for %s: %v", key, derr)
+				}
+			}
+		}
+	}()
+
 	if s.oci != nil {
 		if err := s.oci.put(ctx, rawKey, msg.Raw, "message/rfc822"); err != nil {
 			return fmt.Errorf("store raw email: %w", err)
@@ -141,6 +164,7 @@ func (s *Store) SaveMessage(ctx context.Context, msg *ParsedMessage) error {
 			return fmt.Errorf("spool raw email: %w", err)
 		}
 	}
+	uploaded = append(uploaded, rawKey)
 
 	type attStored struct {
 		att Attachment
@@ -161,11 +185,20 @@ func (s *Store) SaveMessage(ctx context.Context, msg *ParsedMessage) error {
 			return fmt.Errorf("spool attachment %q: %w", att.Filename, err)
 		}
 		storedAtts = append(storedAtts, attStored{att: att, key: key})
+		uploaded = append(uploaded, key)
 	}
 
 	headersJSON, err := json.Marshal(msg.Headers)
 	if err != nil {
 		return fmt.Errorf("marshal headers: %w", err)
+	}
+	dkimDomains := msg.DKIMVerifiedDomains
+	if dkimDomains == nil {
+		dkimDomains = []string{}
+	}
+	dkimJSON, err := json.Marshal(dkimDomains)
+	if err != nil {
+		return fmt.Errorf("marshal dkim domains: %w", err)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -186,13 +219,15 @@ func (s *Store) SaveMessage(ctx context.Context, msg *ParsedMessage) error {
 			  helo_domain, subject, from_name, from_email, to_header, cc_header,
 			  message_id, date_header, received_at, headers, body_text, body_html,
 			  provider, provider_rule, provider_signal, raw_object_key, raw_storage,
-			  raw_size_bytes, attachment_count)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
+			  raw_size_bytes, attachment_count, spf_result, dmarc_result,
+			  dkim_verified_domains, ptr_forward_confirmed)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)`,
 			messageID, recipient, localpart, msg.MailFrom, msg.SenderIP, msg.SenderIPPtr,
 			msg.HeloDomain, msg.Subject, msg.FromName, msg.FromEmail, msg.ToHeader, msg.CcHeader,
 			msg.MessageID, msg.DateHeader, now, headersJSON, msg.BodyText, msg.BodyHTML,
 			msg.Provider, msg.ProviderRule, msg.ProviderSignal, rawKey, rawStorage,
-			int64(len(msg.Raw)), len(storedAtts),
+			int64(len(msg.Raw)), len(storedAtts), msg.SPFResult, msg.DMARCResult,
+			dkimJSON, msg.PTRConfirmed,
 		); err != nil {
 			return fmt.Errorf("insert message: %w", err)
 		}
@@ -212,10 +247,18 @@ func (s *Store) SaveMessage(ctx context.Context, msg *ParsedMessage) error {
 
 func (s *Store) spoolPut(key string, data []byte) error {
 	path := filepath.Join(s.spoolDir, filepath.FromSlash(key))
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return os.WriteFile(path, data, 0o600)
+}
+
+// deleteObject removes one stored object (orphan cleanup / retention).
+func (s *Store) deleteObject(ctx context.Context, key, storage string) error {
+	if storage == "oci" && s.oci != nil {
+		return s.oci.delete(ctx, key)
+	}
+	return os.Remove(filepath.Join(s.spoolDir, filepath.FromSlash(key)))
 }
 
 func sanitizeFilename(name string) string {
@@ -279,6 +322,10 @@ type MessageRow struct {
 	RawStorage      string     `json:"rawStorage"`
 	RawSizeBytes    int64      `json:"rawSizeBytes"`
 	AttachmentCount int        `json:"attachmentCount"`
+	SPFResult       string     `json:"spfResult"`
+	DMARCResult     string     `json:"dmarcResult"`
+	DKIMVerified    []string   `json:"dkimVerifiedDomains"`
+	PTRConfirmed    bool       `json:"ptrForwardConfirmed"`
 	CreatedAt       time.Time  `json:"createdAt"`
 }
 
@@ -301,22 +348,50 @@ type MessageDetail struct {
 const messageColumns = `"id", "recipient", "mail_from", "sender_ip", "sender_ip_ptr", "helo_domain",
 	"subject", "from_name", "from_email", "message_id", "date_header", "received_at",
 	"provider", "provider_rule", "provider_signal", "raw_object_key", "raw_storage",
-	"raw_size_bytes", "attachment_count", "created_at"`
+	"raw_size_bytes", "attachment_count", "spf_result", "dmarc_result",
+	"dkim_verified_domains", "ptr_forward_confirmed", "created_at"`
 
 func scanMessageRow(row pgx.Row) (*MessageRow, error) {
 	var m MessageRow
 	var dateHeader *time.Time
+	var dkimJSON []byte
 	err := row.Scan(
 		&m.ID, &m.Recipient, &m.MailFrom, &m.SenderIP, &m.SenderIPPtr, &m.HeloDomain,
 		&m.Subject, &m.FromName, &m.FromEmail, &m.MessageID, &dateHeader, &m.ReceivedAt,
 		&m.Provider, &m.ProviderRule, &m.ProviderSignal, &m.RawObjectKey, &m.RawStorage,
-		&m.RawSizeBytes, &m.AttachmentCount, &m.CreatedAt,
+		&m.RawSizeBytes, &m.AttachmentCount, &m.SPFResult, &m.DMARCResult,
+		&dkimJSON, &m.PTRConfirmed, &m.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
 	m.DateHeader = dateHeader
+	m.DKIMVerified = []string{}
+	if len(dkimJSON) > 0 {
+		_ = json.Unmarshal(dkimJSON, &m.DKIMVerified)
+	}
 	return &m, nil
+}
+
+// isUUIDFormat reports whether s looks like a canonical UUID — used
+// to answer 404 (not 500) for malformed message IDs.
+func isUUIDFormat(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *Store) ListMessages(ctx context.Context, f MessageFilter) ([]MessageRow, error) {
@@ -358,6 +433,9 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) ([]MessageRow
 }
 
 func (s *Store) GetMessage(ctx context.Context, id string) (*MessageDetail, error) {
+	if !isUUIDFormat(id) {
+		return nil, nil // malformed ID is a 404, not a database error
+	}
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT %s FROM inbound_message WHERE id = $1`, messageColumns), id)
 	msg, err := scanMessageRow(row)
 	if err == pgx.ErrNoRows {
@@ -385,6 +463,80 @@ func (s *Store) GetMessage(ctx context.Context, id string) (*MessageDetail, erro
 		return nil, err
 	}
 	return detail, nil
+}
+
+// DeleteExpired removes messages (and their objects) older than
+// days, in batches of 500. Object deletion is best-effort: rows are
+// removed even if an object delete fails (logged), bounding disk use
+// even when the backend is flaky. Returns messages deleted.
+func (s *Store) DeleteExpired(ctx context.Context, days int) (int, error) {
+	if days <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -days)
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT "id", "raw_object_key", "raw_storage" FROM inbound_message
+		 WHERE received_at < $1 ORDER BY received_at ASC LIMIT 500`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	type victim struct{ id, rawKey, storage string }
+	var victims []victim
+	ids := []string{}
+	for rows.Next() {
+		var v victim
+		if err := rows.Scan(&v.id, &v.rawKey, &v.storage); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		victims = append(victims, v)
+		ids = append(ids, v.id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(victims) == 0 {
+		return 0, nil
+	}
+
+	attRows, err := s.pool.Query(ctx,
+		`SELECT a.object_key, m.raw_storage FROM inbound_attachment a
+		 JOIN inbound_message m ON m.id = a.message_id WHERE a.message_id = ANY($1)`, ids)
+	if err != nil {
+		return 0, err
+	}
+	type objRef struct{ key, storage string }
+	var objs []objRef
+	for _, v := range victims {
+		if v.rawKey != "" {
+			objs = append(objs, objRef{v.rawKey, v.storage})
+		}
+	}
+	for attRows.Next() {
+		var o objRef
+		if err := attRows.Scan(&o.key, &o.storage); err != nil {
+			attRows.Close()
+			return 0, err
+		}
+		objs = append(objs, o)
+	}
+	attRows.Close()
+	if err := attRows.Err(); err != nil {
+		return 0, err
+	}
+
+	for _, o := range objs {
+		if err := s.deleteObject(ctx, o.key, o.storage); err != nil {
+			log.Printf("[mailserver] retention delete failed for %s: %v", o.key, err)
+		}
+	}
+	tag, err := s.pool.Exec(ctx, `DELETE FROM inbound_message WHERE id = ANY($1)`, ids)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
 
 // --- OCI client: hand-signed REST (Signature v1), mirroring the Node
@@ -457,7 +609,8 @@ func (o *ociClient) put(ctx context.Context, objectName string, data []byte, con
 		"content-type: " + contentType,
 		fmt.Sprintf("content-length: %d", len(data)),
 	}, "\n")
-	sig, err := o.signer.Sign(nil, []byte(signingString), crypto.SHA256)
+	signingDigest := sha256.Sum256([]byte(signingString))
+	sig, err := o.signer.Sign(rand.Reader, signingDigest[:], crypto.SHA256)
 	if err != nil {
 		return fmt.Errorf("sign oci request: %w", err)
 	}
@@ -484,6 +637,47 @@ func (o *ociClient) put(ctx context.Context, objectName string, data []byte, con
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 512))
 		return fmt.Errorf("oci put failed (%d): %s", res.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// delete removes one object (best-effort orphan cleanup + retention).
+func (o *ociClient) delete(ctx context.Context, objectName string) error {
+	host := fmt.Sprintf("objectstorage.%s.oraclecloud.com", o.region)
+	path := fmt.Sprintf("/n/%s/b/%s/o/%s",
+		url.PathEscape(o.namespace), url.PathEscape(o.bucket), url.PathEscape(objectName))
+	date := time.Now().UTC().Format(http.TimeFormat)
+	signingString := strings.Join([]string{
+		fmt.Sprintf("(request-target): delete %s", path),
+		"date: " + date,
+		"host: " + host,
+	}, "\n")
+	digest := sha256.Sum256([]byte(signingString))
+	sig, err := o.signer.Sign(rand.Reader, digest[:], crypto.SHA256)
+	if err != nil {
+		return fmt.Errorf("sign oci delete: %w", err)
+	}
+	authorization := fmt.Sprintf(
+		`Signature version="1",keyId="%s/%s/%s",algorithm="rsa-sha256",headers="(request-target) date host",signature="%s"`,
+		o.tenancy, o.userOCID, o.fingerprint, base64.StdEncoding.EncodeToString(sig),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "https://"+host+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("date", date)
+	req.Header.Set("authorization", authorization)
+	res, err := o.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 512))
+	if res.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return fmt.Errorf("oci delete failed (%d)", res.StatusCode)
 	}
 	return nil
 }

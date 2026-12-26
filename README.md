@@ -12,14 +12,27 @@ results flow:
   subject, from name/email, To/Cc, Message-ID, date, text/HTML
   bodies, attachment metadata (filename, type, size, sha256, key);
 - the sending **provider** identified from header signatures
-  (DKIM `d=`, Return-Path, Received hosts, Message-ID domain,
-  X-Mailer, sender-IP PTR) against a table of 118 providers —
-  Alibaba, Amazon SES, Azure, Scaleway, Brevo, Mailgun, Google
-  Workspace, Microsoft 365, Tencent, SendGrid, Resend, Postmark and
-  ~105 more. The winning rule is stored per message.
+  (verified DKIM `d=`, Return-Path/envelope domain, Received hosts,
+  Message-ID domain, X-Mailer, sender-IP PTR) against a table of 118
+  providers — Alibaba, Amazon SES, Azure, Scaleway, Brevo, Mailgun,
+  Google Workspace, Microsoft 365, Tencent, SendGrid, Resend,
+  Postmark and ~105 more. The winning rule is stored per message.
+- authentication results: DKIM signatures are **cryptographically
+  verified** (only verified domains count for classification), SPF is
+  evaluated for the envelope domain, DMARC alignment is checked
+  against the From domain, and the sender PTR must forward-confirm.
+  Results land in `dkim_verified_domains`, `spf_result`,
+  `dmarc_result`, `ptr_forward_confirmed`.
+- stored HTML bodies are sanitized (scripts/handlers/unsafe URLs
+  stripped) — the raw `.eml` in object storage stays untouched.
+- session hardening: absolute session lifetime + per-IP connection
+  caps, MIME depth/part limits, panic recovery per session, and
+  CRLF-only DATA termination (bare-LF dots are content, closing
+  SMTP-smuggling splits).
 
 It is receive-only and never an open relay: `RCPT TO` outside
-`RECEIVE_DOMAIN` is rejected with `554`.
+`RECEIVE_DOMAIN` is rejected with `554`. Optional inbound STARTTLS
+via `TLS_CERT_PATH`/`TLS_KEY_PATH` (advertised only when set).
 
 ## Run
 
@@ -55,7 +68,10 @@ full annotated list). Essentials:
 | `RECEIVE_DOMAIN` | Domain accepted for RCPT TO (default `reru.sh`) |
 | `MAIL_HOSTNAME` | SMTP greeting name (default `mx.<domain>`) |
 | `SMTP_ADDR` | Listen address — `:25` prod, `:2525` dev |
-| `HTTP_PORT` | Admin/read API port (default `5836`) |
+| `HTTP_BIND` / `HTTP_PORT` | Admin/read API bind (default `127.0.0.1:5836` — loopback; the read API is plain HTTP + token + per-IP rate limit, so expose it only via a private network or TLS proxy) |
+| `SMTP_MAX_SESSION` / `MAX_CONCURRENT_PER_IP` | Absolute session lifetime (s) / per-IP connection cap |
+| `RETENTION_DAYS` | Delete stored mail older than N days (0 = keep forever) |
+| `TLS_CERT_PATH` / `TLS_KEY_PATH` | Inbound STARTTLS certificate pair (both or neither) |
 | `DATABASE_URL` | Postgres for metadata (`POSTGRES_URI` also accepted) |
 | `OCI_REGION` / `OCI_NAMESPACE` / `OCI_BUCKET_NAME` / `OCI_USER_OCID` / `OCI_TENANCY_OCID` / `OCI_FINGERPRINT` / `OCI_PRIVATE_KEY_PATH` (or `OCI_PRIVATE_KEY_PEM`) | Object storage, all-or-nothing |
 | `MAX_MESSAGE_BYTES`, `MAX_RECIPIENTS`, `MAX_CONCURRENT`, `SMTP_TIMEOUT` | Abuse/size limits |

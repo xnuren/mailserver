@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // messageSaver is the storage boundary the SMTP layer depends on
@@ -23,36 +26,94 @@ type messageSaver interface {
 // domain. It is deliberately not an open relay: RCPT TO is accepted
 // only for the configured domain.
 type SMTPServer struct {
-	cfg   *Config
-	saver messageSaver
-	sem   chan struct{}
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
-	ln    net.Listener
-	wg    sync.WaitGroup
+	cfg     *Config
+	saver   messageSaver
+	sem     chan struct{}
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	ipCount map[string]int
+	ln      net.Listener
+	wg      sync.WaitGroup
+	tlsConf *tls.Config // nil unless a cert pair is configured
+
+	healthy   atomic.Bool
+	healthErr atomic.Value // string
 }
 
-func NewSMTPServer(cfg *Config, saver messageSaver) *SMTPServer {
-	return &SMTPServer{
-		cfg:   cfg,
-		saver: saver,
-		sem:   make(chan struct{}, cfg.MaxConcurrent),
-		conns: make(map[net.Conn]struct{}),
+func NewSMTPServer(cfg *Config, saver messageSaver) (*SMTPServer, error) {
+	// Normalize zero-value config (tests construct Config literals).
+	if cfg.MaxSession <= 0 {
+		cfg.MaxSession = 10 * time.Minute
 	}
+	if cfg.MaxPerIP <= 0 {
+		cfg.MaxPerIP = 5
+	}
+	if cfg.MaxMessageBytes <= 0 {
+		cfg.MaxMessageBytes = 25 << 20
+	}
+	if cfg.MaxRecipients <= 0 {
+		cfg.MaxRecipients = 20
+	}
+	if cfg.MaxConcurrent <= 0 {
+		cfg.MaxConcurrent = 50
+	}
+	if cfg.SMTPTimeout <= 0 {
+		cfg.SMTPTimeout = 60 * time.Second
+	}
+
+	s := &SMTPServer{
+		cfg:     cfg,
+		saver:   saver,
+		sem:     make(chan struct{}, cfg.MaxConcurrent),
+		conns:   make(map[net.Conn]struct{}),
+		ipCount: make(map[string]int),
+	}
+	s.healthErr.Store("not listening yet")
+	if cfg.TLSCertPath != "" && cfg.TLSKeyPath != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.TLSCertPath, cfg.TLSKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load TLS cert pair: %w", err)
+		}
+		s.tlsConf = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	}
+	return s, nil
+}
+
+// Healthy reports whether the SMTP listener is accepting. The HTTP
+// /health endpoint surfaces this so a bind failure isn't silent.
+func (s *SMTPServer) Healthy() (bool, string) {
+	if s.healthy.Load() {
+		return true, ""
+	}
+	if v := s.healthErr.Load(); v != nil {
+		return false, fmt.Sprintf("%v", v)
+	}
+	return false, "not listening"
 }
 
 func (s *SMTPServer) ListenAndServe() error {
 	ln, err := net.Listen("tcp", s.cfg.SMTPAddr)
 	if err != nil {
+		s.healthErr.Store(err.Error())
 		return err
 	}
 	s.mu.Lock()
 	s.ln = ln
 	s.mu.Unlock()
+	s.healthy.Store(true)
+	s.healthErr.Store("")
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			s.healthy.Store(false)
+			s.healthErr.Store(err.Error())
 			return err // listener closed (shutdown) or fatal accept error
+		}
+		ip := remoteIP(conn)
+		if !s.acquireIP(ip) {
+			_, _ = io.WriteString(conn, "421 4.7.0 too many concurrent sessions from your address\r\n")
+			_ = conn.Close()
+			continue
 		}
 		select {
 		case s.sem <- struct{}{}:
@@ -60,13 +121,45 @@ func (s *SMTPServer) ListenAndServe() error {
 			go func() {
 				defer s.wg.Done()
 				defer func() { <-s.sem }()
+				defer s.releaseIP(ip)
 				s.handle(conn)
 			}()
 		default:
+			s.releaseIP(ip)
 			_, _ = io.WriteString(conn, "421 4.7.0 too many concurrent sessions, try again later\r\n")
 			_ = conn.Close()
 		}
 	}
+}
+
+func (s *SMTPServer) acquireIP(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.MaxPerIP > 0 && s.ipCount[ip] >= s.cfg.MaxPerIP {
+		return false
+	}
+	s.ipCount[ip]++
+	return true
+}
+
+func (s *SMTPServer) releaseIP(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := s.ipCount[ip]; n <= 1 {
+		delete(s.ipCount, ip)
+	} else {
+		s.ipCount[ip] = n - 1
+	}
+}
+
+func remoteIP(conn net.Conn) string {
+	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		return addr.IP.String()
+	}
+	if host, _, err := net.SplitHostPort(conn.RemoteAddr().String()); err == nil {
+		return host
+	}
+	return ""
 }
 
 func (s *SMTPServer) Close() error {
@@ -85,6 +178,7 @@ func (s *SMTPServer) Close() error {
 		_ = c.Close()
 	}
 	s.wg.Wait()
+	s.healthy.Store(false)
 	return err
 }
 
@@ -99,25 +193,34 @@ func (s *SMTPServer) track(conn net.Conn, add bool) {
 }
 
 type smtpSession struct {
-	server     *SMTPServer
-	conn       net.Conn
-	reader     *bufio.Reader
-	peerIP     string
-	helo       string
-	mailFrom   string
-	recipients []string
+	server      *SMTPServer
+	conn        net.Conn
+	reader      *bufio.Reader
+	peerIP      string
+	helo        string
+	mailFrom    string
+	mailSet     bool // MAIL FROM seen (empty string alone can't distinguish <> bounce path)
+	recipients  []string
+	maxDeadline time.Time
 }
 
 func (s *SMTPServer) handle(conn net.Conn) {
 	defer conn.Close()
+	// One bad session must never take the process down.
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[mailserver] panic in session from %s: %v", remoteIP(conn), rec)
+		}
+	}()
 	s.track(conn, true)
 	defer s.track(conn, false)
 
-	sess := &smtpSession{server: s, conn: conn, reader: bufio.NewReader(conn)}
-	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-		sess.peerIP = addr.IP.String()
-	} else if host, _, err := net.SplitHostPort(conn.RemoteAddr().String()); err == nil {
-		sess.peerIP = host
+	sess := &smtpSession{
+		server:      s,
+		conn:        conn,
+		reader:      bufio.NewReader(conn),
+		peerIP:      remoteIP(conn),
+		maxDeadline: time.Now().Add(s.cfg.MaxSession),
 	}
 
 	if !sess.writeLine(fmt.Sprintf("220 %s ESMTP ready", s.cfg.MailHostname)) {
@@ -136,6 +239,9 @@ func (s *SMTPServer) handle(conn net.Conn) {
 
 // dispatch handles one command line; false means close the connection.
 func (s *smtpSession) dispatch(line string) bool {
+	if strings.ContainsRune(line, '\x00') {
+		return s.writeLine("501 Syntax error: NUL byte in command")
+	}
 	trimmed := strings.TrimRight(line, "\r\n")
 	if strings.TrimSpace(trimmed) == "" {
 		return s.writeLine("250 OK")
@@ -143,18 +249,23 @@ func (s *smtpSession) dispatch(line string) bool {
 	verb, arg, _ := strings.Cut(trimmed, " ")
 	switch strings.ToUpper(verb) {
 	case "EHLO":
-		s.helo = firstToken(arg)
+		s.helo = sanitizeHelo(firstToken(arg))
 		s.resetTxn()
-		return s.writeLines(
+		lines := []string{
 			fmt.Sprintf("250-%s", s.server.cfg.MailHostname),
 			fmt.Sprintf("250-SIZE %d", s.server.cfg.MaxMessageBytes),
-			"250-8BITMIME",
-			"250 HELP",
-		)
+		}
+		if s.server.tlsConf != nil {
+			lines = append(lines, "250-STARTTLS")
+		}
+		lines = append(lines, "250-8BITMIME", "250 HELP")
+		return s.writeLines(lines...)
 	case "HELO":
-		s.helo = firstToken(arg)
+		s.helo = sanitizeHelo(firstToken(arg))
 		s.resetTxn()
 		return s.writeLine(fmt.Sprintf("250 %s", s.server.cfg.MailHostname))
+	case "STARTTLS":
+		return s.handleStartTLS()
 	case "MAIL":
 		return s.handleMail(arg)
 	case "RCPT":
@@ -174,35 +285,88 @@ func (s *smtpSession) dispatch(line string) bool {
 	}
 }
 
+func (s *smtpSession) handleStartTLS() bool {
+	if s.server.tlsConf == nil {
+		return s.writeLine("502 STARTTLS not available")
+	}
+	if !s.writeLine("220 Ready to start TLS") {
+		return false
+	}
+	tlsConn := tls.Server(s.conn, s.server.tlsConf)
+	ctx, cancel := context.WithTimeout(context.Background(), s.server.cfg.SMTPTimeout)
+	defer cancel()
+	s.touchDeadline()
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		log.Printf("[mailserver] STARTTLS handshake from %s failed: %v", s.peerIP, err)
+		return false
+	}
+	s.conn = tlsConn
+	s.reader = bufio.NewReader(tlsConn)
+	s.resetTxn()
+	s.helo = ""
+	return true
+}
+
 func (s *smtpSession) handleMail(arg string) bool {
-	addr, ok := extractAddress(arg, "FROM:")
+	addr, isNull, ok := parsePath(arg, "FROM:")
 	if !ok {
 		return s.writeLine("501 Syntax error in parameters")
 	}
-	s.mailFrom = addr
 	s.recipients = nil
+	if isNull {
+		// Bounce <> — valid empty reverse-path.
+		s.mailFrom = ""
+		s.mailSet = true
+		return s.writeLine("250 OK")
+	}
+	if !strings.Contains(addr, "@") {
+		// Bare localpart: domain implied by HELO (RFC 5321 §4.1.2).
+		domain := s.helo
+		if domain == "" {
+			domain = s.server.cfg.ReceiveDomain
+		}
+		addr += "@" + domain
+	}
+	if !isValidMailbox(addr) {
+		return s.writeLine("553 Sender address rejected")
+	}
+	s.mailFrom = addr
+	s.mailSet = true
 	return s.writeLine("250 OK")
 }
 
 func (s *smtpSession) handleRcpt(arg string) bool {
-	if s.mailFrom == "" {
+	if !s.mailSet {
 		return s.writeLine("503 Bad sequence of commands: MAIL first")
 	}
-	addr, ok := extractAddress(arg, "TO:")
-	if !ok {
+	addr, isNull, ok := parsePath(arg, "TO:")
+	if !ok || isNull {
 		return s.writeLine("501 Syntax error in parameters")
+	}
+	if !strings.Contains(addr, "@") {
+		// Bare localpart (e.g. postmaster) implies our domain.
+		addr += "@" + s.server.cfg.ReceiveDomain
+	}
+	if !isValidMailbox(addr) {
+		return s.writeLine("553 Recipient address rejected")
 	}
 	domain := ""
 	if at := strings.LastIndex(addr, "@"); at >= 0 {
 		domain = strings.ToLower(addr[at+1:])
 	}
 	if domain != s.server.cfg.ReceiveDomain {
-		return s.writeLine(fmt.Sprintf("554 Recipient address rejected: domain not accepted here"))
+		return s.writeLine("554 Recipient address rejected: domain not accepted here")
+	}
+	lowered := strings.ToLower(addr)
+	for _, existing := range s.recipients {
+		if existing == lowered {
+			return s.writeLine("250 OK") // duplicate: acknowledge, store once
+		}
 	}
 	if len(s.recipients) >= s.server.cfg.MaxRecipients {
 		return s.writeLine("452 Too many recipients")
 	}
-	s.recipients = append(s.recipients, strings.ToLower(addr))
+	s.recipients = append(s.recipients, lowered)
 	return s.writeLine("250 OK")
 }
 
@@ -217,25 +381,27 @@ func (s *smtpSession) handleData() bool {
 	var buf bytes.Buffer
 	oversize := false
 	for {
-		line, err := s.readLineRaw()
+		rawLine, err := s.readLineRawBytes()
 		if err != nil {
 			return false // connection died mid-DATA; discard partial message
 		}
-		trimmed := strings.TrimRight(line, "\r\n")
-		if trimmed == "." {
+		// Only a CRLF-terminated lone dot ends DATA. A bare-LF "."
+		// is content, not a terminator (SMTP smuggling guard), and
+		// every line is otherwise preserved byte-for-byte so the
+		// stored .eml matches what was sent (DKIM-safe).
+		if string(rawLine) == ".\r\n" {
 			break
 		}
-		// Dot-unstuffing: a leading ".." loses one dot.
-		if strings.HasPrefix(trimmed, "..") {
-			trimmed = trimmed[1:]
+		line := rawLine
+		if len(line) > 0 && line[0] == '.' {
+			line = line[1:] // dot-unstuffing
 		}
 		if !oversize {
-			if buf.Len()+len(trimmed)+2 > s.server.cfg.MaxMessageBytes {
+			if buf.Len()+len(line) > s.server.cfg.MaxMessageBytes {
 				oversize = true
 				buf.Reset()
 			} else {
-				buf.WriteString(trimmed)
-				buf.WriteString("\r\n")
+				buf.Write(line)
 			}
 		}
 	}
@@ -249,12 +415,13 @@ func (s *smtpSession) handleData() bool {
 
 	receivedAt := time.Now().UTC()
 	parsed := ParseMessage(buf.Bytes(), s.peerIP, s.helo, mailFrom, recipients, receivedAt)
+	EvaluateAuth(parsed)
 	Classify(parsed)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := s.server.saver.SaveMessage(ctx, parsed); err != nil {
-		log.Printf("[mailserver] store failed for %v (from %s): %v", recipients, mailFrom, err)
+		log.Printf("[mailserver] store failed for %q from %q: %v", recipients, mailFrom, err)
 		return s.writeLine("451 Requested action aborted: local error in processing")
 	}
 	return s.writeLine("250 OK")
@@ -262,6 +429,7 @@ func (s *smtpSession) handleData() bool {
 
 func (s *smtpSession) resetTxn() {
 	s.mailFrom = ""
+	s.mailSet = false
 	s.recipients = nil
 }
 
@@ -281,15 +449,17 @@ func (s *smtpSession) writeLines(lines ...string) bool {
 
 // readLine reads one command line (CRLF or LF terminated), capped.
 func (s *smtpSession) readLine() (string, error) {
-	return s.readLineCapped(8192)
+	b, err := s.readLineBytes(8192)
+	return string(b), err
 }
 
-func (s *smtpSession) readLineRaw() (string, error) {
-	// DATA lines can be long (base64 bodies); allow up to the message cap.
-	return s.readLineCapped(s.server.cfg.MaxMessageBytes + 4096)
+// readLineRawBytes reads one DATA line verbatim (including its
+// terminator), capped at the message size limit.
+func (s *smtpSession) readLineRawBytes() ([]byte, error) {
+	return s.readLineBytes(s.server.cfg.MaxMessageBytes + 4096)
 }
 
-func (s *smtpSession) readLineCapped(max int) (string, error) {
+func (s *smtpSession) readLineBytes(max int) ([]byte, error) {
 	s.touchDeadline()
 	var buf []byte
 	for {
@@ -297,18 +467,24 @@ func (s *smtpSession) readLineCapped(max int) (string, error) {
 		if len(frag) > 0 {
 			buf = append(buf, frag...)
 			if len(buf) > max {
-				return "", fmt.Errorf("line too long")
+				return nil, fmt.Errorf("line too long")
 			}
 		}
 		if err == bufio.ErrBufferFull {
 			continue
 		}
-		return string(buf), err
+		return buf, err
 	}
 }
 
+// touchDeadline applies min(idle-now, absolute session deadline): the
+// idle timer resets on activity, but no session outlives MaxSession.
 func (s *smtpSession) touchDeadline() {
-	_ = s.conn.SetDeadline(time.Now().Add(s.server.cfg.SMTPTimeout))
+	deadline := time.Now().Add(s.server.cfg.SMTPTimeout)
+	if deadline.After(s.maxDeadline) {
+		deadline = s.maxDeadline
+	}
+	_ = s.conn.SetDeadline(deadline)
 }
 
 func firstToken(s string) string {
@@ -318,21 +494,77 @@ func firstToken(s string) string {
 	return ""
 }
 
-// extractAddress pulls the mailbox out of `FROM:<a@b> SIZE=123`-style
-// arguments: the angle-addr if present, else the first token after
-// the keyword.
-func extractAddress(arg, keyword string) (string, bool) {
-	rest := arg
-	if len(rest) >= len(keyword) && strings.EqualFold(rest[:len(keyword)], keyword) {
-		rest = rest[len(keyword):]
+// sanitizeHelo keeps only printable ASCII domain characters; anything
+// else (invalid UTF-8, controls, spaces) yields an empty HELO rather
+// than poisoned data reaching storage.
+func sanitizeHelo(token string) string {
+	if token == "" || !utf8.ValidString(token) {
+		return ""
 	}
-	rest = strings.TrimSpace(rest)
-	if strings.HasPrefix(rest, "<") {
-		if end := strings.Index(rest, ">"); end >= 0 {
-			return strings.TrimSpace(rest[1:end]), rest[1:end] != ""
+	for _, r := range token {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '.' {
+			return ""
 		}
-		return "", false
 	}
-	addr := firstToken(rest)
-	return addr, addr != ""
+	return token
+}
+
+// parsePath extracts the path from `FROM:<a@b> SIZE=…`-style
+// arguments. The keyword is required (junk like `MAIL junk` is
+// rejected). Returns (addr, isNullPath, ok); <> is the null path.
+func parsePath(arg, keyword string) (addr string, isNull bool, ok bool) {
+	if len(arg) < len(keyword) || !strings.EqualFold(arg[:len(keyword)], keyword) {
+		return "", false, false
+	}
+	rest := strings.TrimSpace(arg[len(keyword):])
+	if !strings.HasPrefix(rest, "<") {
+		token := firstToken(rest)
+		return token, false, token != ""
+	}
+	end := strings.Index(rest, ">")
+	if end < 0 {
+		return "", false, false
+	}
+	inner := strings.TrimSpace(rest[1:end])
+	if inner == "" {
+		return "", true, true
+	}
+	return inner, false, true
+}
+
+// isValidMailbox applies the syntax checks a receiving server should
+// enforce before an address can reach storage or logs.
+func isValidMailbox(addr string) bool {
+	if addr == "" || len(addr) > 320 {
+		return false
+	}
+	if strings.ContainsAny(addr, " \t\r\n\x00<>") || !utf8.ValidString(addr) {
+		return false
+	}
+	if strings.Count(addr, "@") != 1 {
+		return false
+	}
+	local, domain, _ := strings.Cut(addr, "@")
+	if local == "" || len(local) > 64 || strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") || strings.Contains(local, "..") {
+		return false
+	}
+	for _, r := range local {
+		if r < 33 || r > 126 {
+			return false
+		}
+	}
+	if domain == "" || len(domain) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
