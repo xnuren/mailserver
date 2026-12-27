@@ -327,11 +327,19 @@ var providerRules = []ProviderRule{
 func Classify(msg *ParsedMessage) {
 	// DKIM only counts once cryptographically verified (auth.go) — an
 	// unverified d= header is sender-controlled decoration anyone can
-	// forge. Return-Path falls back to the envelope sender (MAIL FROM)
-	// when the header is absent.
-	returnPathCandidates := nonEmpty(msg.returnPathDomain())
-	if envDomain := domainOfAddress(msg.MailFrom); envDomain != "" && !slices.Contains(returnPathCandidates, envDomain) {
-		returnPathCandidates = append(returnPathCandidates, envDomain)
+	// forge. Return-Path/envelope domains only count when SPF passed
+	// for the envelope sender — otherwise both are attacker-chosen
+	// strings. The PTR name only counts when forward-confirmed.
+	var returnPathCandidates []string
+	if msg.SPFResult == "pass" {
+		returnPathCandidates = nonEmpty(msg.returnPathDomain())
+		if envDomain := domainOfAddress(msg.MailFrom); envDomain != "" && !slices.Contains(returnPathCandidates, envDomain) {
+			returnPathCandidates = append(returnPathCandidates, envDomain)
+		}
+	}
+	var ptrCandidates []string
+	if msg.PTRConfirmed {
+		ptrCandidates = nonEmpty(msg.SenderIPPtr)
 	}
 	candidates := map[string][]string{
 		"dkim":        msg.DKIMVerifiedDomains,
@@ -339,7 +347,7 @@ func Classify(msg *ParsedMessage) {
 		"received":    msg.receivedHosts(),
 		"message_id":  nonEmpty(msg.messageIDDomain()),
 		"x_mailer":    mailerValues(msg),
-		"ptr":         nonEmpty(msg.SenderIPPtr),
+		"ptr":         ptrCandidates,
 	}
 
 	applyRule := func(rule ProviderRule, signal string) {

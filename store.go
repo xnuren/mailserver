@@ -147,7 +147,12 @@ func (s *Store) SaveMessage(ctx context.Context, msg *ParsedMessage) (err error)
 	defer func() {
 		if err != nil {
 			for _, key := range uploaded {
-				if derr := s.deleteObject(ctx, key, rawStorage); derr != nil {
+				// Fresh context per delete: the save ctx may already
+				// have timed out, which would make cleanup a no-op.
+				dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				derr := s.deleteObject(dctx, key, rawStorage)
+				cancel()
+				if derr != nil {
 					log.Printf("[mailserver] orphan cleanup failed for %s: %v", key, derr)
 				}
 			}
@@ -258,7 +263,10 @@ func (s *Store) deleteObject(ctx context.Context, key, storage string) error {
 	if storage == "oci" && s.oci != nil {
 		return s.oci.delete(ctx, key)
 	}
-	return os.Remove(filepath.Join(s.spoolDir, filepath.FromSlash(key)))
+	if err := os.Remove(filepath.Join(s.spoolDir, filepath.FromSlash(key))); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func sanitizeFilename(name string) string {
@@ -466,77 +474,94 @@ func (s *Store) GetMessage(ctx context.Context, id string) (*MessageDetail, erro
 }
 
 // DeleteExpired removes messages (and their objects) older than
-// days, in batches of 500. Object deletion is best-effort: rows are
-// removed even if an object delete fails (logged), bounding disk use
-// even when the backend is flaky. Returns messages deleted.
+// days, looping batches of 500 until caught up (bounded per call).
+// Object keys are deduplicated first — multi-recipient mail shares
+// one raw object across rows, so deleting per row would double-delete.
+// Object deletion is best-effort: rows are removed even if an object
+// delete fails (logged). Returns messages deleted.
 func (s *Store) DeleteExpired(ctx context.Context, days int) (int, error) {
 	if days <= 0 {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days)
+	total := 0
+	for batch := 0; batch < 100; batch++ {
+		rows, err := s.pool.Query(ctx,
+			`SELECT "id", "raw_object_key", "raw_storage" FROM inbound_message
+			 WHERE received_at < $1 ORDER BY received_at ASC LIMIT 500`, cutoff)
+		if err != nil {
+			return total, err
+		}
+		type victim struct{ id, rawKey, storage string }
+		var victims []victim
+		ids := []string{}
+		for rows.Next() {
+			var v victim
+			if err := rows.Scan(&v.id, &v.rawKey, &v.storage); err != nil {
+				rows.Close()
+				return total, err
+			}
+			victims = append(victims, v)
+			ids = append(ids, v.id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return total, err
+		}
+		if len(victims) == 0 {
+			break
+		}
 
-	rows, err := s.pool.Query(ctx,
-		`SELECT "id", "raw_object_key", "raw_storage" FROM inbound_message
-		 WHERE received_at < $1 ORDER BY received_at ASC LIMIT 500`, cutoff)
-	if err != nil {
-		return 0, err
-	}
-	type victim struct{ id, rawKey, storage string }
-	var victims []victim
-	ids := []string{}
-	for rows.Next() {
-		var v victim
-		if err := rows.Scan(&v.id, &v.rawKey, &v.storage); err != nil {
-			rows.Close()
-			return 0, err
+		seen := map[string]string{} // object key -> storage
+		addObj := func(key, storage string) {
+			if key == "" {
+				return
+			}
+			if _, ok := seen[key]; !ok {
+				seen[key] = storage
+			}
 		}
-		victims = append(victims, v)
-		ids = append(ids, v.id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if len(victims) == 0 {
-		return 0, nil
-	}
+		for _, v := range victims {
+			addObj(v.rawKey, v.storage)
+		}
+		attRows, err := s.pool.Query(ctx,
+			`SELECT a.object_key, m.raw_storage FROM inbound_attachment a
+			 JOIN inbound_message m ON m.id = a.message_id WHERE a.message_id = ANY($1)`, ids)
+		if err != nil {
+			return total, err
+		}
+		var attErr error
+		for attRows.Next() {
+			var key, storage string
+			if err := attRows.Scan(&key, &storage); err != nil {
+				attErr = err
+				break
+			}
+			addObj(key, storage)
+		}
+		attRows.Close()
+		if attErr != nil {
+			return total, attErr
+		}
+		if err := attRows.Err(); err != nil {
+			return total, err
+		}
 
-	attRows, err := s.pool.Query(ctx,
-		`SELECT a.object_key, m.raw_storage FROM inbound_attachment a
-		 JOIN inbound_message m ON m.id = a.message_id WHERE a.message_id = ANY($1)`, ids)
-	if err != nil {
-		return 0, err
-	}
-	type objRef struct{ key, storage string }
-	var objs []objRef
-	for _, v := range victims {
-		if v.rawKey != "" {
-			objs = append(objs, objRef{v.rawKey, v.storage})
+		for key, storage := range seen {
+			if err := s.deleteObject(ctx, key, storage); err != nil {
+				log.Printf("[mailserver] retention delete failed for %s: %v", key, err)
+			}
+		}
+		tag, err := s.pool.Exec(ctx, `DELETE FROM inbound_message WHERE id = ANY($1)`, ids)
+		if err != nil {
+			return total, err
+		}
+		total += int(tag.RowsAffected())
+		if len(victims) < 500 {
+			break
 		}
 	}
-	for attRows.Next() {
-		var o objRef
-		if err := attRows.Scan(&o.key, &o.storage); err != nil {
-			attRows.Close()
-			return 0, err
-		}
-		objs = append(objs, o)
-	}
-	attRows.Close()
-	if err := attRows.Err(); err != nil {
-		return 0, err
-	}
-
-	for _, o := range objs {
-		if err := s.deleteObject(ctx, o.key, o.storage); err != nil {
-			log.Printf("[mailserver] retention delete failed for %s: %v", o.key, err)
-		}
-	}
-	tag, err := s.pool.Exec(ctx, `DELETE FROM inbound_message WHERE id = ANY($1)`, ids)
-	if err != nil {
-		return 0, err
-	}
-	return int(tag.RowsAffected()), nil
+	return total, nil
 }
 
 // --- OCI client: hand-signed REST (Signature v1), mirroring the Node

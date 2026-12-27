@@ -129,6 +129,9 @@ func main() {
 		_ = smtpServer.Close()
 	}()
 
+	if cfg.HTTPHost == "127.0.0.1" || cfg.HTTPHost == "localhost" || cfg.HTTPHost == "::1" {
+		log.Printf("warning: admin API bound to loopback only (%s) — a backend on another host needs HTTP_BIND set (behind a private network/TLS proxy) or it will get connection refused", httpAddr)
+	}
 	log.Printf("mailserver admin API listening on http://%s (/health, /messages)", httpAddr)
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
@@ -213,10 +216,12 @@ func writeJSONErr(w http.ResponseWriter, status int, msg string) {
 // key, not inlined) for the future results phase to consume.
 func listMessagesHandler(cfg *Config, store *Store, limiter *rateLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !readTokenOK(cfg, w, r) {
+		// Rate-limit BEFORE the token check so unauthenticated
+		// token guessing is throttled too.
+		if !rateLimitOK(limiter, w, r) {
 			return
 		}
-		if !rateLimitOK(limiter, w, r) {
+		if !readTokenOK(cfg, w, r) {
 			return
 		}
 		q := r.URL.Query()
@@ -258,10 +263,10 @@ func listMessagesHandler(cfg *Config, store *Store, limiter *rateLimiter) http.H
 // its attachment metadata.
 func getMessageHandler(cfg *Config, store *Store, limiter *rateLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !readTokenOK(cfg, w, r) {
+		if !rateLimitOK(limiter, w, r) {
 			return
 		}
-		if !rateLimitOK(limiter, w, r) {
+		if !readTokenOK(cfg, w, r) {
 			return
 		}
 		id := strings.TrimPrefix(r.URL.Path, "/messages/")

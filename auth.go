@@ -126,7 +126,7 @@ func canonicalizeBody(body []byte, relaxed bool) []byte {
 	for i := range lines {
 		lines[i] = strings.TrimRight(lines[i], "\r")
 		if relaxed {
-			lines[i] = compressWSP(lines[i])
+			lines[i] = compressWSPBody(lines[i])
 		}
 	}
 	for len(lines) > 0 && lines[len(lines)-1] == "" {
@@ -155,6 +155,26 @@ func compressWSP(s string) string {
 	return strings.Trim(b.String(), " ")
 }
 
+// compressWSPBody is relaxed body canonicalization per line: WSP
+// runs (including leading indentation) reduce to a single space;
+// trailing WSP is removed. Leading WSP is NOT stripped entirely.
+func compressWSPBody(s string) string {
+	var b strings.Builder
+	inWSP := false
+	for _, r := range s {
+		if r == ' ' || r == '\t' {
+			if !inWSP {
+				b.WriteByte(' ')
+			}
+			inWSP = true
+			continue
+		}
+		inWSP = false
+		b.WriteRune(r)
+	}
+	return strings.TrimRight(b.String(), " ")
+}
+
 func canonicalizeHeader(f rawField, relaxed bool) string {
 	if !relaxed {
 		return strings.Join(f.Lines, "\r\n")
@@ -180,11 +200,30 @@ var dkimBTagRe = regexp.MustCompile(`(?i)(b\s*=)[^;]*`)
 
 func verifyDKIMDomains(ctx context.Context, raw []byte) []string {
 	fields, body := splitRawMessage(raw)
-	var verified []string
 
+	// More than one From header makes the signed identity ambiguous
+	// (a signature can cover one instance while a reader shows
+	// another) — trust no signature on such a message.
+	fromCount := 0
+	for _, f := range fields {
+		if strings.EqualFold(f.Name, "From") {
+			fromCount++
+		}
+	}
+	if fromCount != 1 {
+		return nil
+	}
+
+	const maxSignatures = 5 // bound work: each sig re-hashes the body + DNS
+	var verified []string
+	processed := 0
 	for _, sig := range fields {
 		if !strings.EqualFold(sig.Name, "DKIM-Signature") {
 			continue
+		}
+		processed++
+		if processed > maxSignatures {
+			break
 		}
 		tags := parseDKIMTags(sig.unfoldedValue())
 		if strings.ToLower(tags["a"]) != "rsa-sha256" {
@@ -196,6 +235,19 @@ func verifyDKIMDomains(ctx context.Context, raw []byte) []string {
 		bhB64 := strings.Join(strings.Fields(tags["bh"]), "")
 		bB64 := strings.Join(strings.Fields(tags["b"]), "")
 		if domain == "" || selector == "" || hList == "" || bhB64 == "" || bB64 == "" {
+			continue
+		}
+		// The signature must cover From — otherwise it proves nothing
+		// about who the message claims to be from (DMARC alignment
+		// would be meaningless).
+		signsFrom := false
+		for _, name := range strings.Split(hList, ":") {
+			if strings.EqualFold(strings.TrimSpace(name), "from") {
+				signsFrom = true
+				break
+			}
+		}
+		if !signsFrom {
 			continue
 		}
 		headerCanon, bodyCanon := "simple", "simple"
@@ -244,10 +296,10 @@ func verifyDKIMDomains(ctx context.Context, raw []byte) []string {
 		if !okAll {
 			continue
 		}
-		sigField := rawField{Name: sig.Name}
-		for _, line := range sig.Lines {
-			sigField.Lines = append(sigField.Lines, dkimBTagRe.ReplaceAllString(line, "${1}"))
-		}
+		// Empty the b= value across the whole (possibly folded)
+		// field: join first, strip across line breaks, then re-split.
+		emptied := dkimBTagRe.ReplaceAllString(strings.Join(sig.Lines, "\r\n"), "${1}")
+		sigField := rawField{Name: sig.Name, Lines: strings.Split(emptied, "\r\n")}
 		canon.WriteString(canonicalizeHeader(sigField, relaxedHeader))
 
 		// Public key from DNS.
@@ -322,11 +374,10 @@ func evalSPF(ctx context.Context, ip netip.Addr, domain string, depth int, looku
 	}
 	txts, err := dnsLookupTXT(ctx, domain)
 	if err != nil {
-		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		if isDNSNotFound(err) {
 			return "none", domain
 		}
-		return "none", domain
+		return "temperror", domain
 	}
 	var record string
 	count := 0
@@ -360,9 +411,12 @@ func evalSPF(ctx context.Context, ip netip.Addr, domain string, depth int, looku
 			qualifier = c
 			rest = rest[1:]
 		}
-		matched, permErr := spfMechMatches(ctx, ip, domain, rest, depth, lookups)
-		if permErr {
+		matched, mechErr := spfMechMatches(ctx, ip, domain, rest, depth, lookups)
+		if mechErr == spfErrPerm {
 			return "permerror", domain
+		}
+		if mechErr == spfErrTemp {
+			return "temperror", domain
 		}
 		if matched {
 			return spfQualifierResult(qualifier), domain
@@ -391,112 +445,140 @@ func spfQualifierResult(q byte) string {
 	}
 }
 
+// SPF mechanism error kinds.
+const (
+	spfOK = iota
+	spfErrPerm
+	spfErrTemp
+)
+
+func isDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
 // spfMechMatches evaluates one mechanism body (qualifier stripped).
-// Returns (matched, permError).
-func spfMechMatches(ctx context.Context, ip netip.Addr, domain, mech string, depth int, lookups *int) (bool, bool) {
+// Returns (matched, errKind): 0=none, 1=permerror, 2=temperror.
+func spfMechMatches(ctx context.Context, ip netip.Addr, domain, mech string, depth int, lookups *int) (bool, int) {
 	name, arg := mech, ""
 	if idx := strings.IndexAny(mech, ":/"); idx >= 0 {
 		name, arg = mech[:idx], mech[idx:]
 	}
 	switch strings.ToLower(name) {
 	case "all":
-		return true, false
+		return true, spfOK
 	case "ip4":
 		cidr := strings.TrimPrefix(arg, ":")
 		if cidr == "" {
-			return false, true
+			return false, spfErrPerm
 		}
 		if !strings.Contains(cidr, "/") {
 			cidr += "/32"
 		}
 		pfx, err := netip.ParsePrefix(cidr)
 		if err != nil {
-			return false, true
+			return false, spfErrPerm
 		}
-		return ip.Is4() && pfx.Masked().Contains(ip), false
+		return ip.Is4() && pfx.Masked().Contains(ip), spfOK
 	case "ip6":
 		cidr := strings.TrimPrefix(arg, ":")
 		if cidr == "" {
-			return false, true
+			return false, spfErrPerm
 		}
 		if !strings.Contains(cidr, "/") {
 			cidr += "/128"
 		}
 		pfx, err := netip.ParsePrefix(cidr)
 		if err != nil {
-			return false, true
+			return false, spfErrPerm
 		}
-		return ip.Is6() && pfx.Masked().Contains(ip), false
+		return ip.Is6() && pfx.Masked().Contains(ip), spfOK
 	case "a":
 		*lookups++
 		if *lookups > 10 {
-			return false, true
+			return false, spfErrPerm
 		}
 		dom, plen := spfArgDomainPlen(arg, domain)
 		addrs, err := dnsLookupIP(ctx, addrNetwork(ip), dom)
 		if err != nil {
-			return false, false
+			if isDNSNotFound(err) {
+				return false, spfOK
+			}
+			return false, spfErrTemp
 		}
-		return anyInPrefix(addrs, ip, plen), false
+		return anyInPrefix(addrs, ip, plen), spfOK
 	case "mx":
 		*lookups++
 		if *lookups > 10 {
-			return false, true
+			return false, spfErrPerm
 		}
 		dom, plen := spfArgDomainPlen(arg, domain)
 		mxs, err := dnsLookupMX(ctx, dom)
 		if err != nil {
-			return false, false
+			if isDNSNotFound(err) {
+				return false, spfOK
+			}
+			return false, spfErrTemp
 		}
 		for _, mx := range mxs {
 			*lookups++
 			if *lookups > 10 {
-				return false, true
+				return false, spfErrPerm
 			}
 			addrs, err := dnsLookupIP(ctx, addrNetwork(ip), strings.TrimSuffix(mx.Host, "."))
-			if err == nil && anyInPrefix(addrs, ip, plen) {
-				return true, false
+			if err != nil {
+				if !isDNSNotFound(err) {
+					return false, spfErrTemp
+				}
+				continue
+			}
+			if anyInPrefix(addrs, ip, plen) {
+				return true, spfOK
 			}
 		}
-		return false, false
+		return false, spfOK
 	case "include":
 		*lookups++
 		if *lookups > 10 {
-			return false, true
+			return false, spfErrPerm
 		}
 		incDomain := strings.TrimPrefix(arg, ":")
 		if incDomain == "" {
-			return false, true
+			return false, spfErrPerm
 		}
 		inner, _ := evalSPF(ctx, ip, incDomain, depth+1, lookups)
 		switch inner {
 		case "pass":
-			return true, false
-		case "permerror":
-			return false, true
+			return true, spfOK
 		case "temperror":
-			return false, true
-		case "none":
-			return false, true
+			return false, spfErrTemp
+		case "permerror", "none":
+			return false, spfErrPerm
 		default:
-			return false, false
+			return false, spfOK
 		}
 	case "exists":
 		*lookups++
 		if *lookups > 10 {
-			return false, true
+			return false, spfErrPerm
 		}
 		dom := strings.TrimPrefix(arg, ":")
 		if dom == "" {
-			return false, true
+			return false, spfErrPerm
 		}
 		addrs, err := dnsLookupIP(ctx, addrNetwork(ip), dom)
-		return err == nil && len(addrs) > 0, false
+		if err != nil {
+			if isDNSNotFound(err) {
+				return false, spfOK
+			}
+			return false, spfErrTemp
+		}
+		return len(addrs) > 0, spfOK
 	case "ptr":
 		// Deprecated mechanism: treated as no match.
-		return false, false
+		return false, spfOK
 	default:
-		return false, true
+		return false, spfErrPerm
 	}
 }
 
@@ -572,31 +654,126 @@ func evaluateDMARC(ctx context.Context, fromDomain, spfResult, spfDomain string,
 	if fromDomain == "" {
 		return "none", ""
 	}
-	txts, err := dnsLookupTXT(ctx, "_dmarc."+fromDomain)
-	if err != nil {
-		return "none", ""
-	}
-	var record string
-	for _, txt := range txts {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(txt)), "v=dmarc1") {
-			record = txt
-			break
-		}
+
+	// Discovery: exact From domain first; if that has no record and
+	// the From is a subdomain of its organizational domain, query the
+	// org domain and apply its sp= policy (falling back to p=).
+	record, isSubdomainRecord, dnsErr := lookupDMARCRecord(ctx, fromDomain)
+	if dnsErr {
+		return "temperror", ""
 	}
 	if record == "" {
 		return "none", ""
 	}
-	policy = parseDMARCPolicy(record)
+	tags := parseDMARCTags(record)
+	policy = tags["p"]
+	if isSubdomainRecord {
+		if sp := tags["sp"]; sp != "" {
+			policy = sp
+		}
+	}
+	if policy == "" {
+		policy = "none"
+	}
 
-	if spfResult == "pass" && domainsAligned(spfDomain, fromDomain) {
+	adkimStrict := strings.EqualFold(tags["adkim"], "s")
+	aspfStrict := strings.EqualFold(tags["aspf"], "s")
+
+	if spfResult == "pass" && domainsAlignedMode(spfDomain, fromDomain, aspfStrict) {
 		return "pass", policy
 	}
 	for _, d := range dkimDomains {
-		if domainsAligned(d, fromDomain) {
+		if domainsAlignedMode(d, fromDomain, adkimStrict) {
 			return "pass", policy
 		}
 	}
 	return "fail", policy
+}
+
+// lookupDMARCRecord finds the DMARC record for a From domain.
+// Returns (record, foundAtOrgDomainForSubdomain, dnsFailure).
+func lookupDMARCRecord(ctx context.Context, fromDomain string) (string, bool, bool) {
+	find := func(domain string) (string, bool, bool) {
+		txts, err := dnsLookupTXT(ctx, "_dmarc."+domain)
+		if err != nil {
+			if isDNSNotFound(err) {
+				return "", false, false
+			}
+			return "", false, true
+		}
+		for _, txt := range txts {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(txt)), "v=dmarc1") {
+				return txt, true, false
+			}
+		}
+		return "", false, false
+	}
+
+	if rec, found, failed := find(fromDomain); found || failed {
+		return rec, false, failed
+	}
+	org := organizationalDomain(fromDomain)
+	if org != "" && org != fromDomain {
+		if rec, found, failed := find(org); found || failed {
+			return rec, found, failed
+		}
+	}
+	return "", false, false
+}
+
+func parseDMARCTags(record string) map[string]string {
+	tags := map[string]string{}
+	for _, part := range strings.Split(record, ";") {
+		k, v, ok := strings.Cut(part, "=")
+		if ok {
+			tags[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+		}
+	}
+	return tags
+}
+
+// multiLabelSuffixes are common public-suffix-style endings where the
+// organizational domain is three labels, not two.
+var multiLabelSuffixes = map[string]bool{
+	"co.uk": true, "org.uk": true, "ac.uk": true, "gov.uk": true,
+	"com.au": true, "net.au": true, "org.au": true,
+	"co.nz": true, "org.nz": true,
+	"com.br": true, "com.cn": true, "com.tw": true, "com.hk": true,
+	"co.jp": true, "co.kr": true, "co.in": true, "co.za": true,
+}
+
+// organizationalDomain reduces a domain to its registrable domain
+// (last two labels, or three under a known multi-label suffix).
+func organizationalDomain(domain string) string {
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if domain == "" {
+		return ""
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) <= 2 {
+		return domain
+	}
+	last2 := strings.Join(labels[len(labels)-2:], ".")
+	if multiLabelSuffixes[last2] {
+		if len(labels) <= 3 {
+			return domain
+		}
+		return strings.Join(labels[len(labels)-3:], ".")
+	}
+	return last2
+}
+
+// domainsAlignedMode checks DMARC alignment: strict requires exact
+// equality; relaxed requires the same organizational domain.
+func domainsAlignedMode(a, b string, strict bool) bool {
+	a, b = strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+	if a == "" || b == "" {
+		return false
+	}
+	if strict {
+		return a == b
+	}
+	return organizationalDomain(a) == organizationalDomain(b)
 }
 
 func parseDMARCPolicy(record string) string {
@@ -607,14 +784,4 @@ func parseDMARCPolicy(record string) string {
 		}
 	}
 	return ""
-}
-
-// domainsAligned is relaxed alignment approximated as exact-or-subdomain
-// either way (organizational-domain alignment without a PSL).
-func domainsAligned(a, b string) bool {
-	a, b = strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
-	if a == "" || b == "" {
-		return false
-	}
-	return a == b || strings.HasSuffix(a, "."+b) || strings.HasSuffix(b, "."+a)
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestProviderRuleCount(t *testing.T) {
@@ -61,19 +62,32 @@ func TestClassifySignals(t *testing.T) {
 			provider: "Google Workspace", signal: "received",
 		},
 		{
-			name: "return-path resend",
-			msg: &ParsedMessage{Headers: map[string][]string{
-				"Return-Path": {"<bounce@bounces.resend.com>"},
-			}},
+			name: "return-path resend (spf pass)",
+			msg: &ParsedMessage{
+				SPFResult: "pass",
+				Headers: map[string][]string{
+					"Return-Path": {"<bounce@bounces.resend.com>"},
+				},
+			},
 			provider: "Resend", signal: "return_path",
 		},
 		{
-			name: "envelope sender fallback",
+			name: "envelope sender fallback (spf pass)",
 			msg: &ParsedMessage{
-				MailFrom: "bounce@bounces.resend.com",
-				Headers:  map[string][]string{},
+				MailFrom:  "bounce@bounces.resend.com",
+				SPFResult: "pass",
+				Headers:   map[string][]string{},
 			},
 			provider: "Resend", signal: "return_path",
+		},
+		{
+			name: "envelope sender ignored without spf pass",
+			msg: &ParsedMessage{
+				MailFrom:  "bounce@bounces.resend.com",
+				SPFResult: "fail",
+				Headers:   map[string][]string{},
+			},
+			provider: "unknown", signal: "",
 		},
 		{
 			name: "received sendgrid",
@@ -103,9 +117,14 @@ func TestClassifySignals(t *testing.T) {
 			provider: "Microsoft 365", signal: "x_mailer",
 		},
 		{
-			name:     "ptr scaleway",
-			msg:      &ParsedMessage{SenderIPPtr: "mail123.scw.cloud.scaleway.com"},
+			name:     "ptr scaleway (forward-confirmed)",
+			msg:      &ParsedMessage{SenderIPPtr: "mail123.scw.cloud.scaleway.com", PTRConfirmed: true},
 			provider: "Scaleway", signal: "ptr",
+		},
+		{
+			name:     "unconfirmed ptr ignored",
+			msg:      &ParsedMessage{SenderIPPtr: "mail123.scw.cloud.scaleway.com"},
+			provider: "unknown", signal: "",
 		},
 		{
 			name: "verified dkim beats received",
@@ -224,28 +243,18 @@ func TestMIMEDepthLimit(t *testing.T) {
 	}
 }
 
-func TestDKIMVerificationRoundTrip(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := "hello dkim\r\n"
+// signRawDKIM builds a DKIM-signed raw message (relaxed/relaxed)
+// over the given headers/body with the given h= list.
+func signRawDKIM(t *testing.T, priv *rsa.PrivateKey, headers []string, body, hList string) string {
+	t.Helper()
 	bh := sha256.Sum256(canonicalizeBody([]byte(body), true))
-
-	headers := []string{
-		"From: Alice <alice@shop.example>",
-		"To: Bob <bob@reru.sh>",
-		"Subject: signed",
-		"Date: Fri, 27 Dec 2026 01:00:00 +0000",
-	}
 	sigTemplate := "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=test; " +
-		"h=from:to:subject:date; bh=" + base64.StdEncoding.EncodeToString(bh[:]) + "; b="
+		"h=" + hList + "; bh=" + base64.StdEncoding.EncodeToString(bh[:]) + "; b="
 
-	// Signing input: canonicalized signed headers + sig field with
-	// empty b= (same construction the verifier uses).
 	fields, _ := splitRawMessage([]byte(strings.Join(headers, "\r\n") + "\r\n" + sigTemplate + "\r\n\r\n" + body))
 	var canon strings.Builder
-	for _, name := range []string{"from", "to", "subject", "date"} {
+	for _, name := range strings.Split(hList, ":") {
+		name = strings.TrimSpace(name)
 		for _, f := range fields {
 			if strings.EqualFold(f.Name, name) {
 				canon.WriteString(canonicalizeHeader(f, true) + "\r\n")
@@ -263,10 +272,13 @@ func TestDKIMVerificationRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawGood := strings.Join(headers, "\r\n") + "\r\n" +
+	return strings.Join(headers, "\r\n") + "\r\n" +
 		strings.Replace(sigTemplate, "b=", "b="+base64.StdEncoding.EncodeToString(sig), 1) +
 		"\r\n\r\n" + body
+}
 
+func installDKIMDNS(t *testing.T, priv *rsa.PrivateKey) {
+	t.Helper()
 	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
 	if err != nil {
 		t.Fatal(err)
@@ -276,9 +288,25 @@ func TestDKIMVerificationRoundTrip(t *testing.T) {
 		if name == "test._domainkey.example.com" {
 			return []string{"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(pubDER)}, nil
 		}
-		return nil, fmt.Errorf("nxdomain")
+		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
 	}
 	t.Cleanup(func() { dnsLookupTXT = prevTXT })
+}
+
+var dkimTestHeaders = []string{
+	"From: Alice <alice@shop.example>",
+	"To: Bob <bob@reru.sh>",
+	"Subject: signed",
+	"Date: Fri, 27 Dec 2026 01:00:00 +0000",
+}
+
+func TestDKIMVerificationRoundTrip(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installDKIMDNS(t, priv)
+	rawGood := signRawDKIM(t, priv, dkimTestHeaders, "hello dkim\r\n", "from:to:subject:date")
 
 	ctx := context.Background()
 	got := verifyDKIMDomains(ctx, []byte(rawGood))
@@ -288,6 +316,39 @@ func TestDKIMVerificationRoundTrip(t *testing.T) {
 	tampered := strings.Replace(rawGood, "hello dkim", "HELLO DKIM", 1)
 	if got := verifyDKIMDomains(ctx, []byte(tampered)); len(got) != 0 {
 		t.Fatalf("tampered body verified: %v", got)
+	}
+}
+
+func TestDKIMRequiresFromAndHandlesFoldedB(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installDKIMDNS(t, priv)
+	ctx := context.Background()
+
+	// Signature that does not cover From must be rejected even
+	// though the crypto is valid.
+	noFrom := signRawDKIM(t, priv, dkimTestHeaders, "hello dkim\r\n", "to:subject:date")
+	if got := verifyDKIMDomains(ctx, []byte(noFrom)); len(got) != 0 {
+		t.Fatalf("no-from signature verified: %v", got)
+	}
+
+	// Folded b= value (split mid-base64 with CRLF+WSP) must verify.
+	good := signRawDKIM(t, priv, dkimTestHeaders, "hello dkim\r\n", "from:to:subject:date")
+	bPos := strings.Index(good, "; b=")
+	if bPos < 0 {
+		t.Fatal("b= not found in signed fixture")
+	}
+	folded := good[:bPos+len("; b=")+20] + "\r\n\t" + good[bPos+len("; b=")+20:]
+	if got := verifyDKIMDomains(ctx, []byte(folded)); len(got) != 1 {
+		t.Fatalf("folded signature failed to verify: %v", got)
+	}
+
+	// A second From header invalidates trust in every signature.
+	doubleFrom := strings.Replace(good, "To: Bob", "From: ceo@bank.example\r\nTo: Bob", 1)
+	if got := verifyDKIMDomains(ctx, []byte(doubleFrom)); len(got) != 0 {
+		t.Fatalf("multiple-From message verified: %v", got)
 	}
 }
 
@@ -321,8 +382,23 @@ func (f *fakeSaver) SaveMessage(_ context.Context, msg *ParsedMessage) error {
 	return nil
 }
 
+// installNotFoundDNS makes all auth DNS lookups fail fast as
+// NXDOMAIN so integration tests never depend on real DNS latency.
+func installNotFoundDNS(t *testing.T) {
+	t.Helper()
+	prevTXT, prevIP, prevMX := dnsLookupTXT, dnsLookupIP, dnsLookupMX
+	notFound := func(name string) error {
+		return &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	}
+	dnsLookupTXT = func(_ context.Context, name string) ([]string, error) { return nil, notFound(name) }
+	dnsLookupIP = func(_ context.Context, _, host string) ([]net.IP, error) { return nil, notFound(host) }
+	dnsLookupMX = func(_ context.Context, name string) ([]*net.MX, error) { return nil, notFound(name) }
+	t.Cleanup(func() { dnsLookupTXT, dnsLookupIP, dnsLookupMX = prevTXT, prevIP, prevMX })
+}
+
 func startTestServer(t *testing.T, saver messageSaver) (addr string, closeFn func()) {
 	t.Helper()
+	installNotFoundDNS(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -499,7 +575,7 @@ func TestSMTPAddressingRules(t *testing.T) {
 	}
 }
 
-func TestBareLFDotDoesNotTerminateData(t *testing.T) {
+func TestBareLFSmuggleRejected(t *testing.T) {
 	saver := &fakeSaver{}
 	addr, closeFn := startTestServer(t, saver)
 	defer closeFn()
@@ -516,18 +592,119 @@ func TestBareLFDotDoesNotTerminateData(t *testing.T) {
 	c.send("DATA")
 	c.expectPrefix("354")
 	c.sendRaw("Subject: smuggle test\r\n\r\nline1\r\n")
-	c.sendRaw(".\n") // bare LF dot: content, NOT a terminator
+	c.sendRaw(".\n") // bare LF: smuggling ambiguity (and not a terminator)
 	c.sendRaw("line2\r\n")
 	c.sendRaw(".\r\n") // real terminator
-	c.expectPrefix("250")
+	c.expectPrefix("554")
 	c.send("QUIT")
 	c.expectPrefix("221")
 
-	if len(saver.msgs) != 1 {
-		t.Fatalf("saved = %d, want exactly 1 (no smuggled split)", len(saver.msgs))
+	if len(saver.msgs) != 0 {
+		t.Fatalf("saved = %d, want 0 (bare-LF message rejected, not split)", len(saver.msgs))
 	}
-	body := saver.msgs[0].BodyText
-	if !strings.Contains(body, "line1") || !strings.Contains(body, "line2") {
-		t.Errorf("body missing lines around bare-LF dot: %q", body)
+}
+
+func TestMultipleFromRejected(t *testing.T) {
+	saver := &fakeSaver{}
+	addr, closeFn := startTestServer(t, saver)
+	defer closeFn()
+
+	c := dialTestClient(t, addr)
+	defer c.conn.Close()
+
+	c.send("EHLO tester.example")
+	c.expectPrefix("250")
+	c.send("MAIL FROM:<alice@shop.example>")
+	c.expectPrefix("250")
+	c.send("RCPT TO:<spam-x@reru.sh>")
+	c.expectPrefix("250")
+	c.send("DATA")
+	c.expectPrefix("354")
+	c.sendRaw("From: ceo@bank.example\r\nFrom: alice@shop.example\r\nSubject: forged?\r\n\r\nbody\r\n.\r\n")
+	c.expectPrefix("554")
+	c.send("QUIT")
+	c.expectPrefix("221")
+
+	if len(saver.msgs) != 0 {
+		t.Fatalf("saved = %d, want 0 (multiple From rejected)", len(saver.msgs))
+	}
+}
+
+func TestRelaxedBodyLeadingWSP(t *testing.T) {
+	got := string(canonicalizeBody([]byte("  indented  \r\nnext\r\n"), true))
+	want := " indented\r\nnext\r\n"
+	if got != want {
+		t.Fatalf("relaxed body = %q, want %q", got, want)
+	}
+}
+
+func TestPoisonFieldsCleaned(t *testing.T) {
+	raw := "From: B\xffob <bob@example.com>\r\n" +
+		"To: x@reru.sh\r\n" +
+		"Message-ID: <abc\x00def@example.com>\r\n" +
+		"Subject: hi\x00there\r\n\r\n" +
+		"body\x00text\r\n"
+	msg := ParseMessage([]byte(raw), "127.0.0.1", "mx.example", "bob@example.com", []string{"x@reru.sh"}, time.Now().UTC())
+	for name, field := range map[string]string{
+		"messageID": msg.MessageID,
+		"fromName":  msg.FromName,
+		"fromEmail": msg.FromEmail,
+		"subject":   msg.Subject,
+		"bodyText":  msg.BodyText,
+	} {
+		if strings.ContainsRune(field, '\x00') {
+			t.Errorf("%s contains NUL: %q", name, field)
+		}
+		if !utf8.ValidString(field) {
+			t.Errorf("%s is not valid UTF-8: %q", name, field)
+		}
+	}
+}
+
+func TestSPFAndDMARCDNSTemperror(t *testing.T) {
+	prevTXT := dnsLookupTXT
+	dnsLookupTXT = func(_ context.Context, _ string) ([]string, error) {
+		return nil, fmt.Errorf("server misbehaving")
+	}
+	t.Cleanup(func() { dnsLookupTXT = prevTXT })
+
+	if got := evaluateSPF(context.Background(), "203.0.113.7", "example.com"); got != "temperror" {
+		t.Errorf("spf on DNS failure = %q, want temperror", got)
+	}
+	if got, _ := evaluateDMARC(context.Background(), "example.com", "pass", "example.com", nil); got != "temperror" {
+		t.Errorf("dmarc on DNS failure = %q, want temperror", got)
+	}
+}
+
+func TestDMARCOrgDomainStrictAndSP(t *testing.T) {
+	prevTXT := dnsLookupTXT
+	dnsLookupTXT = func(_ context.Context, name string) ([]string, error) {
+		switch name {
+		case "_dmarc.mail.example.com":
+			return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+		case "_dmarc.example.com":
+			return []string{"v=DMARC1; p=none; sp=reject; adkim=s; aspf=r"}, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	}
+	t.Cleanup(func() { dnsLookupTXT = prevTXT })
+
+	ctx := context.Background()
+	// SPF relaxed alignment (org domain) passes for the subdomain
+	// From; policy comes from sp= because the record lives at the org.
+	got, policy := evaluateDMARC(ctx, "mail.example.com", "pass", "mail.example.com", nil)
+	if got != "pass" || policy != "reject" {
+		t.Errorf("subdomain spf relaxed: got (%q,%q), want (pass,reject)", got, policy)
+	}
+	// DKIM strict alignment: d=example.com does NOT align with
+	// From mail.example.com under adkim=s.
+	got, _ = evaluateDMARC(ctx, "mail.example.com", "fail", "other.com", []string{"example.com"})
+	if got != "fail" {
+		t.Errorf("strict dkim alignment: got %q, want fail", got)
+	}
+	// Exact-domain DKIM passes strict alignment.
+	got, _ = evaluateDMARC(ctx, "mail.example.com", "fail", "other.com", []string{"mail.example.com"})
+	if got != "pass" {
+		t.Errorf("strict dkim exact: got %q, want pass", got)
 	}
 }

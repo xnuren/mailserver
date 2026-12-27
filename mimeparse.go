@@ -15,7 +15,7 @@ import (
 	"net/mail"
 	"regexp"
 
-	"golang.org/x/net/html"
+	"github.com/microcosm-cc/bluemonday"
 	"strings"
 	"time"
 )
@@ -113,11 +113,11 @@ func ParseMessage(raw []byte, senderIP, helo, mailFrom string, recipients []stri
 		msg.FromName = cleanText(addrs.Name)
 		msg.FromEmail = strings.ToLower(addrs.Address)
 	} else {
-		msg.FromEmail = strings.ToLower(strings.TrimSpace(header.Get("From")))
+		msg.FromEmail = strings.ToLower(cleanText(strings.TrimSpace(header.Get("From"))))
 	}
 	msg.ToHeader = cleanText(strings.TrimSpace(header.Get("To")))
 	msg.CcHeader = cleanText(strings.TrimSpace(header.Get("Cc")))
-	msg.MessageID = strings.Trim(strings.TrimSpace(header.Get("Message-Id")), "<>")
+	msg.MessageID = cleanText(strings.Trim(strings.TrimSpace(header.Get("Message-Id")), "<>"))
 	if d, err := mail.ParseDate(header.Get("Date")); err == nil {
 		msg.DateHeader = &d
 	}
@@ -147,7 +147,7 @@ func scanHeadersFallback(msg *ParsedMessage, raw []byte) {
 	var current string
 	var value strings.Builder
 	flush := func() {
-		v := strings.TrimSpace(value.String())
+		v := cleanText(strings.TrimSpace(value.String()))
 		if current == "message-id" {
 			msg.MessageID = strings.Trim(v, "<>")
 		}
@@ -483,107 +483,17 @@ func (m *ParsedMessage) firstReceivedIP() string {
 }
 
 // sanitizeHTML strips active content from a received HTML body so it
-// can be rendered by a dashboard without stored-XSS risk: dangerous
-// elements (script/style/iframe/object/embed/form/svg/math/…) are
-// dropped with their contents, form controls are dropped, on*
-// event-handler attributes are removed, and URL attributes are
-// limited to safe schemes. The raw .eml in object storage remains
-// the untouched source of truth.
+// can be rendered by a dashboard without stored-XSS risk. Uses the
+// bluemonday allowlist sanitizer (UGC policy): scripts/styles/embeds
+// and event handlers are removed, URL attributes are restricted to
+// safe schemes (entity/control-character smuggling included), and
+// ordinary formatting markup is preserved. The raw .eml in object
+// storage remains the untouched source of truth.
+var htmlSanitizer = bluemonday.UGCPolicy()
+
 func sanitizeHTML(input string) string {
 	if input == "" {
 		return ""
 	}
-	dangerous := map[string]bool{
-		"script": true, "style": true, "iframe": true, "object": true,
-		"embed": true, "applet": true, "form": true, "svg": true,
-		"math": true, "frame": true, "frameset": true, "title": true,
-		"noscript": true, "template": true, "slot": true,
-	}
-	dropped := map[string]bool{
-		"input": true, "button": true, "select": true, "textarea": true,
-		"link": true, "base": true, "meta": true, "embed": true,
-	}
-	urlAttrs := map[string]bool{
-		"href": true, "src": true, "action": true,
-		"formaction": true, "cite": true, "poster": true, "background": true,
-	}
-
-	z := html.NewTokenizer(strings.NewReader(input))
-	var b strings.Builder
-	skipTag := ""
-	skipDepth := 0
-	for {
-		tt := z.Next()
-		if tt == html.ErrorToken {
-			break
-		}
-		switch tt {
-		case html.StartTagToken, html.SelfClosingTagToken:
-			nameBytes, _ := z.TagName()
-			tag := string(nameBytes)
-			if skipDepth > 0 {
-				if tt == html.StartTagToken && tag == skipTag {
-					skipDepth++
-				}
-				continue
-			}
-			if dangerous[tag] {
-				if tt == html.StartTagToken {
-					skipTag = tag
-					skipDepth = 1
-				}
-				continue
-			}
-			if dropped[tag] {
-				continue
-			}
-			b.WriteString("<" + tag)
-			for {
-				key, val, more := z.TagAttr()
-				if !more {
-					break
-				}
-				attr := strings.ToLower(string(key))
-				valStr := string(val)
-				if strings.HasPrefix(attr, "on") {
-					continue
-				}
-				if urlAttrs[attr] {
-					lv := strings.ToLower(strings.TrimSpace(valStr))
-					if strings.HasPrefix(lv, "javascript:") || strings.HasPrefix(lv, "vbscript:") || strings.HasPrefix(lv, "data:text/html") {
-						continue
-					}
-				}
-				b.WriteString(" " + attr + `="` + html.EscapeString(valStr) + `"`)
-			}
-			if tt == html.SelfClosingTagToken {
-				b.WriteString("/>")
-			} else {
-				b.WriteString(">")
-			}
-		case html.EndTagToken:
-			nameBytes, _ := z.TagName()
-			tag := string(nameBytes)
-			if skipDepth > 0 {
-				if tag == skipTag {
-					skipDepth--
-					if skipDepth == 0 {
-						skipTag = ""
-					}
-				}
-				continue
-			}
-			if dangerous[tag] || dropped[tag] {
-				continue
-			}
-			b.WriteString("</" + tag + ">")
-		case html.TextToken:
-			if skipDepth == 0 {
-				b.WriteString(html.EscapeString(string(z.Text())))
-			}
-		default:
-			// Comments, doctypes: dropped.
-		}
-	}
-	return b.String()
+	return htmlSanitizer.Sanitize(input)
 }

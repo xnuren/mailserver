@@ -165,19 +165,34 @@ func remoteIP(conn net.Conn) string {
 func (s *SMTPServer) Close() error {
 	s.mu.Lock()
 	ln := s.ln
-	conns := make([]net.Conn, 0, len(s.conns))
-	for c := range s.conns {
-		conns = append(conns, c)
-	}
 	s.mu.Unlock()
 	var err error
 	if ln != nil {
 		err = ln.Close()
 	}
-	for _, c := range conns {
-		_ = c.Close()
+	// Grace period: let in-flight sessions finish their save and
+	// final 250 instead of cutting them off mid-write (a lost 250
+	// makes senders retry and duplicates mail). Force-close only
+	// after the grace expires (save ctx is 30s; grace is 35s).
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(35 * time.Second):
+		s.mu.Lock()
+		conns := make([]net.Conn, 0, len(s.conns))
+		for c := range s.conns {
+			conns = append(conns, c)
+		}
+		s.mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		<-done
 	}
-	s.wg.Wait()
 	s.healthy.Store(false)
 	return err
 }
@@ -380,6 +395,7 @@ func (s *smtpSession) handleData() bool {
 
 	var buf bytes.Buffer
 	oversize := false
+	smuggled := false
 	for {
 		rawLine, err := s.readLineRawBytes()
 		if err != nil {
@@ -391,6 +407,12 @@ func (s *smtpSession) handleData() bool {
 		// stored .eml matches what was sent (DKIM-safe).
 		if string(rawLine) == ".\r\n" {
 			break
+		}
+		// Any bare LF (not CRLF) or bare CR inside a line is a
+		// smuggling ambiguity: a lenient relay upstream might split
+		// the stream differently. Reject the whole message.
+		if !bytes.HasSuffix(rawLine, []byte("\r\n")) || bytes.ContainsRune(bytes.TrimRight(rawLine, "\r\n"), '\r') {
+			smuggled = true
 		}
 		line := rawLine
 		if len(line) > 0 && line[0] == '.' {
@@ -406,11 +428,26 @@ func (s *smtpSession) handleData() bool {
 		}
 	}
 
+	// Processing (auth evaluation + storage) may outlive the session
+	// cap; extend the absolute deadline so the final 250 can still be
+	// sent — a lost 250 makes the sender retry and duplicate the mail.
+	if ext := time.Now().Add(45 * time.Second); ext.After(s.maxDeadline) {
+		s.maxDeadline = ext
+	}
+
 	mailFrom, recipients := s.mailFrom, s.recipients
 	s.resetTxn()
 
+	if smuggled {
+		return s.writeLine("554 Message contains bare line endings")
+	}
 	if oversize {
 		return s.writeLine("552 Message size exceeds limit")
+	}
+	if countFromHeaders(buf.Bytes()) > 1 {
+		// Ambiguous identity: a signature may cover one From while
+		// readers display another. Permanent rejection, no retry loop.
+		return s.writeLine("554 Multiple From headers not accepted")
 	}
 
 	receivedAt := time.Now().UTC()
@@ -485,6 +522,20 @@ func (s *smtpSession) touchDeadline() {
 		deadline = s.maxDeadline
 	}
 	_ = s.conn.SetDeadline(deadline)
+}
+
+// countFromHeaders counts From header fields in the raw header block.
+func countFromHeaders(raw []byte) int {
+	count := 0
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if line == "" {
+			break
+		}
+		if len(line) >= 5 && strings.EqualFold(line[:5], "From:") {
+			count++
+		}
+	}
+	return count
 }
 
 func firstToken(s string) string {
