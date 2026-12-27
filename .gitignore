@@ -1,0 +1,4 @@
+/mailserver
+.DS_Store
+spool/
+.env

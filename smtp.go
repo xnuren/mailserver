@@ -461,6 +461,11 @@ func (s *smtpSession) handleData() bool {
 		log.Printf("[mailserver] store failed for %q from %q: %v", recipients, mailFrom, err)
 		return s.writeLine("451 Requested action aborted: local error in processing")
 	}
+	// Acceptance log: one line per delivered message so operators can
+	// confirm mail is actually being received (stderr → terminal,
+	// journald under systemd, or the nohup/file redirect).
+	log.Printf("[mailserver] delivered to=%q from=%q subject=%q provider=%s signal=%s senderIP=%s msgid=%q size=%d",
+		recipients, mailFrom, parsed.Subject, parsed.Provider, parsed.ProviderSignal, s.peerIP, parsed.MessageID, len(buf.Bytes()))
 	return s.writeLine("250 OK")
 }
 
