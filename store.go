@@ -350,6 +350,8 @@ type AttachmentRow struct {
 
 type MessageDetail struct {
 	MessageRow
+	BodyText    string          `json:"bodyText"`
+	BodyHTML    string          `json:"bodyHtml"`
 	Attachments []AttachmentRow `json:"attachments"`
 }
 
@@ -379,6 +381,30 @@ func scanMessageRow(row pgx.Row) (*MessageRow, error) {
 		_ = json.Unmarshal(dkimJSON, &m.DKIMVerified)
 	}
 	return &m, nil
+}
+
+// scanMessageDetailRow scans messageColumns plus trailing body_text/body_html.
+func scanMessageDetailRow(row pgx.Row) (*MessageDetail, error) {
+	var detail MessageDetail
+	var dateHeader *time.Time
+	var dkimJSON []byte
+	err := row.Scan(
+		&detail.ID, &detail.Recipient, &detail.MailFrom, &detail.SenderIP, &detail.SenderIPPtr, &detail.HeloDomain,
+		&detail.Subject, &detail.FromName, &detail.FromEmail, &detail.MessageID, &dateHeader, &detail.ReceivedAt,
+		&detail.Provider, &detail.ProviderRule, &detail.ProviderSignal, &detail.RawObjectKey, &detail.RawStorage,
+		&detail.RawSizeBytes, &detail.AttachmentCount, &detail.SPFResult, &detail.DMARCResult,
+		&dkimJSON, &detail.PTRConfirmed, &detail.CreatedAt,
+		&detail.BodyText, &detail.BodyHTML,
+	)
+	if err != nil {
+		return nil, err
+	}
+	detail.DateHeader = dateHeader
+	detail.DKIMVerified = []string{}
+	if len(dkimJSON) > 0 {
+		_ = json.Unmarshal(dkimJSON, &detail.DKIMVerified)
+	}
+	return &detail, nil
 }
 
 // isUUIDFormat reports whether s looks like a canonical UUID — used
@@ -444,15 +470,17 @@ func (s *Store) GetMessage(ctx context.Context, id string) (*MessageDetail, erro
 	if !isUUIDFormat(id) {
 		return nil, nil // malformed ID is a 404, not a database error
 	}
-	row := s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT %s FROM inbound_message WHERE id = $1`, messageColumns), id)
-	msg, err := scanMessageRow(row)
+	// Detail additionally carries the bodies (list endpoint stays
+	// metadata-only). body_html was sanitized at ingest time.
+	row := s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT %s, "body_text", "body_html" FROM inbound_message WHERE id = $1`, messageColumns), id)
+	detail, err := scanMessageDetailRow(row)
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	detail := &MessageDetail{MessageRow: *msg, Attachments: []AttachmentRow{}}
+	detail.Attachments = []AttachmentRow{}
 	rows, err := s.pool.Query(ctx,
 		`SELECT "id", "filename", "content_type", "disposition", "content_id", "size_bytes", "sha256", "object_key"
 		 FROM inbound_attachment WHERE message_id = $1 ORDER BY created_at ASC`, id)
